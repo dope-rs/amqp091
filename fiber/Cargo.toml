@@ -10,11 +10,11 @@ repository = "https://github.com/dope-rs/amqp091"
 readme = "../README.md"
 
 [dependencies]
-dope = { path = "../../dope/layer1/dope", version = "0.75" }
-dope-fiber = { path = "../../dope/layer2/fiber", version = "0.75" }
-dope-amqp091 = { path = "..", version = "0.42.0" }
-o3 = { path = "../../o3", version = "0.60" }
+dope = "0.75"
+dope-fiber = "0.75"
+dope-amqp091 = { path = "..", version = "0.42.1" }
+o3 = "0.60"
 
 [dev-dependencies]
-dope-test = { path = "../../dope/layer2/test", version = "0.75" }
+dope-test = "0.75"
 pin-project = "1.1.13"
