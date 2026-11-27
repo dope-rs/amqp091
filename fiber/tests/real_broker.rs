@@ -2,7 +2,6 @@ use std::env;
 
 use crate::common::amqp::app::{Endpoint, Policy, vars};
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use std::{process, time};
@@ -108,7 +107,6 @@ fn roundtrip() {
             });
             assert!(rt.block_on(run).is_ok(), "AMQP fiber must complete");
         },
-        recover,
         complete,
     );
 }
@@ -173,7 +171,6 @@ fn publisher_confirms_ack() {
             });
             assert!(rt.block_on(run).is_ok(), "AMQP fiber must complete");
         },
-        recover,
         complete,
     );
 }
@@ -361,5 +358,5 @@ fn recovers_consumer() {
                     .expect(DOCUMENT);
             });
             assert!(rt.block_on(run).is_ok(), "AMQP fiber must complete");
-        }, recover, complete);
+        }, complete);
 }

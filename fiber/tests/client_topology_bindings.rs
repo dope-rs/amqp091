@@ -11,7 +11,6 @@ use crate::common::amqp::Peer;
 use crate::common::amqp::wire::{Method, put_short, short};
 use crate::common::client::*;
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 #[test]
@@ -349,7 +348,7 @@ fn keeps_binding_identity() {
                         let ready = conn.observe().ready().await.expect("complete binding replay");
                         conn.control().close(ready, 200, "done").await.expect("close");
                     })).is_ok(), "AMQP fiber must complete");
-                }, recover,
+                },
                 complete,
             );
             broker.finish().expect("binding arguments broker");
@@ -461,7 +460,6 @@ fn passive_declaration_selects_current_binding() {
                         conn.control().close(ready, 200, "done").await.expect("close");
                     })).is_ok(), "AMQP fiber must complete");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("passive current binding broker");
@@ -584,7 +582,6 @@ fn passive_external_current_survives_reconnect() {
                         drop(consumer);
                     })).is_ok(), "AMQP fiber must complete");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("external current broker");

@@ -1,3 +1,4 @@
+use dope_amqp091::adapter::Handle;
 use dope::core::driver::schedule::ready::wake::fanout;
 use dope_amqp091::adapter::conn;
 use dope_amqp091::failure;
@@ -10,7 +11,7 @@ use crate::runtime;
 /// Read-only connection facet.
 #[repr(transparent)]
 pub struct Observe<'app, 'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'app + 'b, B: ?Sized, const ID: u8> {
-    handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+    handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
 }
 
 impl<B: ?Sized, const ID: u8> Copy for Observe<'_, '_, '_, '_, '_, '_, B, ID> {}
@@ -24,7 +25,7 @@ impl<B: ?Sized, const ID: u8> Clone for Observe<'_, '_, '_, '_, '_, '_, B, ID> {
 impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, 'd: 'app + 'b, B: ?Sized, const ID: u8>
     Observe<'app, 'o, 'r, 'c, 'b, 'd, B, ID>
 {
-    pub(super) const fn new(handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>) -> Self {
+    pub(super) const fn new(handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>) -> Self {
         Self { handle }
     }
 
@@ -38,7 +39,7 @@ impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, 'd: 'app + 'b, B: ?Sized, const ID:
             let wake = cx.as_ref().completion();
             let local = local::Access::new(cx.as_mut().region_token());
             handle
-                .adapter
+                .adapter()
                 .connection()
                 .observe()
                 .poll_epoch(local, &mut wait, wake)
@@ -61,7 +62,7 @@ impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, 'd: 'app + 'b, B: ?Sized, const ID:
         use dope_fiber::task::local::Once;
 
         let handle = self.handle;
-        Once::new(move |local| handle.adapter.connection().observe().read(local.read(), f))
+        Once::new(move |local| handle.adapter().connection().observe().read(local.read(), f))
     }
 
     /// Samples the exact topology-ready transport lifetime.
@@ -75,7 +76,7 @@ impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, 'd: 'app + 'b, B: ?Sized, const ID:
         let handle = self.handle;
         Once::new(move |local| {
             handle
-                .adapter
+                .adapter()
                 .connection()
                 .observe()
                 .read_in(local.read(), ready, |view| view.deadline())
@@ -98,7 +99,7 @@ impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, 'd: 'app + 'b, B: ?Sized, const ID:
             let wake = cx.as_ref().completion();
             let local = local::Access::new(cx.as_mut().region_token());
             handle
-                .adapter
+                .adapter()
                 .connection()
                 .observe()
                 .poll_unblock(local, &mut wait, wake)
@@ -107,7 +108,7 @@ impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, 'd: 'app + 'b, B: ?Sized, const ID:
 
     /// Waits until the exact transport generation is no longer active.
     pub fn retired(self, epoch: conn::Epoch<'d, ID>) -> Retired<'o, 'r, 'c, 'b, 'd, ID> {
-        let state = self.handle.adapter.connection().observe();
+        let state = self.handle.adapter().connection().observe();
         Retired::new(state, epoch)
     }
 }

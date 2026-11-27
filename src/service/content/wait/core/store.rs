@@ -4,7 +4,7 @@ use dope::core::driver::route::KeyTag;
 use dope::core::driver::schedule::ready;
 use dope::core::driver::{self, route};
 use dope::manifold::client::conn;
-use dope::net::link::egress::metadata;
+use dope::net::link::egress::lane;
 use o3::buffer::resident;
 use o3::depot::capacity;
 use o3::depot::queue::round::{self, phase, values};
@@ -37,7 +37,7 @@ pub(in crate::service::content::wait) struct Store<'d> {
 
 impl<'d> Store<'d> {
     pub(in crate::service::content::wait) fn try_new(
-        capacity: metadata::LaneCount,
+        capacity: lane::LaneCount,
         bytes: usize,
         fragments: capacity::Count,
         resident: resident::Budget<'d>,

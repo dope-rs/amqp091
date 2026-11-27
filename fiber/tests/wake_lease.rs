@@ -1,6 +1,5 @@
 use crate::common::amqp::Peer;
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use common::wake::probe::{Phase, Probe};
@@ -42,7 +41,6 @@ fn keeps_linear() {
                     .expect("AMQP fiber must complete");
                     assert!(proof.is_ok(), "wake ownership: {proof:?}");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker completion");

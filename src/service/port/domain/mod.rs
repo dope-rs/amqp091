@@ -1,7 +1,5 @@
-use data::compose;
 use dope::core::driver::route::KeyTag;
 use dope::manifold::client::{close, port};
-use dope::net::link::egress::data;
 use o3::base::cell::{local, region};
 use o3::buffer::{pool, resident};
 
@@ -26,11 +24,11 @@ pub(in crate::service) use settings::Settings;
 pub(in crate::service) use storage::Storage;
 pub(crate) use waiters::Waiters;
 
-type Transport<'b, 'd, const ID: u8> =
-    port::Port<'b, 'd, compose::Tagged<pool::Cursor, Option<channels::Lease<'d, ID>>>, KeyTag<ID>>;
+type Transport<'d, const ID: u8> =
+    port::Port<'d, pool::Cursor, KeyTag<ID>, Option<channels::Lease<'d, ID>>>;
 
 pub(crate) struct Domain<'r, 'c, 'b, 'd, const ID: u8> {
-    pub(in crate::service) transport: Transport<'b, 'd, ID>,
+    pub(in crate::service) transport: Transport<'d, ID>,
     pub(crate) session: shared::Root<'r, 'c, 'b, 'd, ID>,
     pub(in crate::service) coordination: service::Coord<'d, ID>,
     pub(in crate::service) admissions: crate::permits::Registry<'c, 'd>,
@@ -39,11 +37,6 @@ pub(crate) struct Domain<'r, 'c, 'b, 'd, const ID: u8> {
     pub(in crate::service) storage: Storage<'c, 'b, 'd>,
     pub(in crate::service) settings: Settings<'d>,
 }
-
-const _: () = assert!(
-    std::mem::size_of::<compose::Tagged<pool::Cursor, Option<channels::Lease<'static, 0>>>>()
-        == std::mem::size_of::<pool::Cursor>() + std::mem::size_of::<usize>()
-);
 
 pub(crate) enum EpochAccess<'c, 'b, 'd, R> {
     Live(R),
@@ -66,7 +59,7 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Domain<'r, 'c, 'b, 'd, ID> {
         active: bool,
     ) -> Result<(), failure::Error> {
         use crate::protocol::method::{Encode, channel::FlowOk};
-        use port::error::Enqueue;
+        use port::write::Error;
 
         let frame = self
             .egress
@@ -74,14 +67,13 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Domain<'r, 'c, 'b, 'd, ID> {
             .ok_or_else(|| failure::Error::Capacity(wire::Capacity::OutboundBuffer))?
             .encode(|output| FlowOk { active }.write(output, lease.id()))?
             .into_output();
-        let frame = compose::Tagged::new(frame, Some(lease));
-        access
-            .with_region(|region| self.transport.try_enqueue(region, target, frame))
-            .map_err(|error| match error {
-                Enqueue::Unknown(_) | Enqueue::Inactive(_) => failure::Error::Closed,
-                Enqueue::Rejected(rejected) => {
-                    let (_, cause) = rejected.into_parts();
-                    failure::Error::Egress(cause)
+        self.transport
+            .try_enqueue(access.into_inner(), target, frame, Some(lease))
+            .map_err(|rejected| {
+                let (_frame, error) = rejected.into_parts();
+                match error {
+                    Error::Unknown | Error::Inactive => failure::Error::Closed,
+                    Error::Rejected(cause) => failure::Error::Egress(cause),
                 }
             })
     }
@@ -214,7 +206,7 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Domain<'r, 'c, 'b, 'd, ID> {
         &self.admissions
     }
 
-    pub(crate) const fn transport(&self) -> &Transport<'b, 'd, ID> {
+    pub(crate) const fn transport(&self) -> &Transport<'d, ID> {
         &self.transport
     }
 

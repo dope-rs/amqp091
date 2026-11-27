@@ -2,7 +2,6 @@ use crate::common::amqp::Peer;
 use crate::common::amqp::wire::Method;
 use crate::common::recovery::broker::tagged;
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use std::time::Duration;
@@ -96,7 +95,6 @@ fn replays_consumer_without_tracked_queue() {
                     }))
                     .expect("fiber");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker");
@@ -214,7 +212,6 @@ fn replays_consumer() {
                     conn.control().close(ready, 200, "done").await.expect("close after recovered ACK");
                 })).is_ok(), "AMQP fiber must complete");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted broker thread");
@@ -309,7 +306,6 @@ fn replays_pending_queue() {
                         conn.control().close(target, 200, "done").await.expect("connection close");
                     })).is_ok(), "AMQP fiber must complete");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("queue recovery broker");
@@ -377,7 +373,6 @@ fn assert_terminal_close(code: u16, text: &str) {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted broker thread");

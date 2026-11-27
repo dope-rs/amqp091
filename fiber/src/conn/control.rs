@@ -1,14 +1,14 @@
+use dope_amqp091::adapter::Handle;
 use dope_amqp091::adapter::conn;
 use dope_amqp091::failure;
 use dope_fiber::abi;
 use o3::base::cell::local;
 
-use crate::runtime;
 
 /// Graceful-close command facet.
 #[repr(transparent)]
 pub struct Control<'app, 'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'app + 'b, B: ?Sized, const ID: u8> {
-    handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+    handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
 }
 
 impl<B: ?Sized, const ID: u8> Copy for Control<'_, '_, '_, '_, '_, '_, B, ID> {}
@@ -22,7 +22,7 @@ impl<B: ?Sized, const ID: u8> Clone for Control<'_, '_, '_, '_, '_, '_, B, ID> {
 impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, 'd: 'app + 'b, B: ?Sized, const ID: u8>
     Control<'app, 'o, 'r, 'c, 'b, 'd, B, ID>
 {
-    pub(super) const fn new(handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>) -> Self {
+    pub(super) const fn new(handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>) -> Self {
         Self { handle }
     }
 
@@ -39,7 +39,7 @@ impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, 'd: 'app + 'b, B: ?Sized, const ID:
     {
         let mut start = self
             .handle
-            .adapter
+            .adapter()
             .connection()
             .control()
             .start(ready, code, text);
@@ -63,7 +63,7 @@ impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, 'd: 'app + 'b, B: ?Sized, const ID:
     {
         let mut close = self
             .handle
-            .adapter
+            .adapter()
             .connection()
             .control()
             .close(ready, code, text);

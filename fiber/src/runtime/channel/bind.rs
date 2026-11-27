@@ -1,3 +1,4 @@
+use dope_amqp091::adapter::Handle;
 use std::{mem, task};
 
 use dope::core::driver::schedule::ready::wake;
@@ -6,7 +7,7 @@ use dope_amqp091::failure;
 use dope_amqp091::protocol::method::Op;
 use o3::base::cell::{local, region};
 
-use crate::runtime::{self, ready};
+use crate::runtime::ready;
 
 pub(crate) struct Bind<'c, 'd, const ID: u8, M> {
     lease: channel::Lease<'c, 'd, ID>,
@@ -24,7 +25,7 @@ pub(crate) struct Run<
     const ID: u8,
     M,
 > {
-    handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+    handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
     ready: conn::Ready<'d, ID>,
     lease: channel::Lease<'c, 'd, ID>,
     call: method::Call<'o, 'r, 'c, 'b, 'd, ID, M>,
@@ -45,12 +46,12 @@ where
 
     fn start(
         self,
-        handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+        handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
         access: local::Access<'_, region::Identity<'d>>,
         ready: conn::Ready<'d, ID>,
     ) -> Result<Self::Run, failure::Runtime<'c, 'b, 'd, ID>> {
         let call = handle
-            .adapter
+            .adapter()
             .methods()
             .reserve(access, ready, self.lease, self.method)?;
         Ok(Run {
@@ -66,7 +67,7 @@ impl<'app, 'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'app + 'b, B: ?Sized, const ID:
     adapter::Poll<'c, 'b, 'd, ID> for Run<'app, 'o, 'r, 'c, 'b, 'd, B, ID, M>
 {
     type Output = (
-        runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+        Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
         conn::Ready<'d, ID>,
         channel::Lease<'c, 'd, ID>,
         M::Output<'b, consumer::Key<'o, 'd, ID>>,

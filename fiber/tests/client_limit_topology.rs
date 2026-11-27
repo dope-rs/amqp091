@@ -7,7 +7,6 @@ use crate::common::amqp::wire::{Method, put_short};
 use crate::common::client::broker::rejection;
 
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope_amqp091::failure;
@@ -59,7 +58,6 @@ fn rejects_without_budget() {
                 );
                 broker.finish().expect("broker").expect("broker protocol");
             },
-            recover,
             complete,
         );
     })
@@ -103,7 +101,6 @@ fn rejects_without_records() {
                 );
                 broker.finish().expect("broker").expect("broker protocol");
             },
-            recover,
             complete,
         );
     })
@@ -146,7 +143,6 @@ fn rejects_without_identity() {
                 );
                 broker.finish().expect("broker").expect("broker protocol");
             },
-            recover,
             complete,
         );
     })
@@ -248,7 +244,6 @@ fn explicit_skips_identity() {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker");
@@ -323,7 +318,6 @@ fn commits_generated_tag() {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker");
@@ -369,7 +363,6 @@ fn rejects_generated_tag() {
                 );
                 broker.finish().expect("broker").expect("broker protocol");
             },
-            recover,
             complete,
         );
     })
@@ -417,7 +410,6 @@ fn rejects_consumer_limit() {
                 );
                 broker.finish().expect("broker").expect("broker protocol");
             },
-            recover,
             complete,
         );
     })
@@ -456,7 +448,6 @@ fn rejects_ambiguous_queue() {
                 );
                 broker.finish().expect("broker").expect("broker protocol");
             },
-            recover,
             complete,
         );
     })

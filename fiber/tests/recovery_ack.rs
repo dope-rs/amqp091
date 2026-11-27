@@ -1,7 +1,6 @@
 use crate::common::amqp::wire::Method;
 use crate::common::recovery::broker::{ack_tag, open_tagged, tagged};
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 use std::task::Poll;
 
@@ -137,7 +136,7 @@ fn rejects_stale_epoch() {
                         .expect("reject settlement");
                     conn.control().close(ready, 200, "done").await.expect("close after settlements");
                 })).is_ok(), "AMQP fiber must complete");
-                }, recover,
+                },
                 complete,
             );
             broker.finish().expect("scripted broker thread");
@@ -251,7 +250,6 @@ fn waits_for_egress_credit() {
                     "AMQP fiber must complete"
                 );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted broker thread");
@@ -353,7 +351,6 @@ fn releases_body_first() {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted broker thread");

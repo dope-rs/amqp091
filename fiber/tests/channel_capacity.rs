@@ -2,7 +2,6 @@ use crate::common::amqp::app::{Endpoint, Policy};
 use crate::common::amqp::wire::Method;
 use crate::common::amqp::{Peer, Tune};
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use std::time::Duration;
@@ -96,7 +95,7 @@ fn rejects_and_reuses() {
                 let second = rt.block_on(conn.channels().open_auto()).expect("reuse fiber").expect("admission after release");
                 assert_eq!(second.id(), 1);
                 rt.block_on(conn.control().close(ready, 200, "done")).expect("connection close fiber").expect("close connection");
-                }, recover, complete);
+                }, complete);
                 broker.finish().expect("broker completion");
             },
         ).expect("broker");

@@ -1,7 +1,7 @@
 use std::mem;
 
 use dope::core::driver::schedule::clock;
-use dope::net::link::pool::change::opening;
+use dope::manifold::client::open as opening;
 use o3::mem::rc;
 
 use crate::failure::{recovery, terminal, wire};

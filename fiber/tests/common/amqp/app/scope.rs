@@ -1,33 +1,29 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::{pin, time};
+use std::time;
 
 use dope::core::driver::route::KeyTag;
 use dope::core::driver::schedule::clock::timer;
 use dope::core::driver::settings;
-use dope::manifold::app::Host;
 use dope::manifold::app::env::Bundle;
 use dope::manifold::network::client;
 use dope::manifold::service::bindings::failures;
 use dope::manifold::service::{bindings, sync};
 use dope::manifold::timing;
 use dope::net::tcp::Tcp;
-use dope::net::wire::Identity;
-use dope::runtime::executor::{self, drive, session};
+use dope::manifold::network::wire::Identity;
+use dope::core::executor::{self, drive, session};
 use dope_amqp091::service::{Logic, Port};
 use dope_amqp091_fiber::conn::Connection;
 use dope_fiber::abi::{self, Fiber};
 use dope_fiber::task::done;
+use dope_test::reclaim::Events;
 
-type App<'app, 'life, 'q, 'h, 'p, 'o, 'r, 'c, 'b, 'd, const ID: u8, P, Q> = session::App<
+type App<'app, 'life, 'o, 'r, 'c, 'b, 'd, const ID: u8, P, Q> = session::App<
     'app,
     'life,
     'd,
-    Host<
-        client::Pool<
-            'q,
-            'h,
-            'p,
+    client::Pool<
             'd,
             'd,
             KeyTag<ID>,
@@ -46,7 +42,7 @@ type App<'app, 'life, 'q, 'h, 'p, 'o, 'r, 'c, 'b, 'd, const ID: u8, P, Q> = sess
             Bundle<Tcp, Identity, P>,
             1,
         >,
-    >,
+    Events,
     Q,
 >;
 
@@ -54,21 +50,18 @@ type App<'app, 'life, 'q, 'h, 'p, 'o, 'r, 'c, 'b, 'd, const ID: u8, P, Q> = sess
 pub struct Scope<
     'app,
     'life: 'app,
-    'q: 'app,
-    'h: 'app,
-    'p: 'app,
     'o: 'app,
     'r: 'o,
     'c: 'r,
     'b: 'c,
-    'd: 'life + 'p + 'b,
+    'd: 'life + 'b,
     const ID: u8,
     P,
     Q = (),
 > where
     P: settings::Profile + timing::Policy,
 {
-    app: App<'app, 'life, 'q, 'h, 'p, 'o, 'r, 'c, 'b, 'd, ID, P, Q>,
+    app: App<'app, 'life, 'o, 'r, 'c, 'b, 'd, ID, P, Q>,
     port: &'o Port<'r, 'c, 'b, 'd, ID>,
     deadline: time::Duration,
 }
@@ -76,24 +69,21 @@ pub struct Scope<
 impl<
     'app,
     'life: 'app,
-    'q: 'app,
-    'h: 'app,
-    'p: 'app,
     'o: 'app,
     'r: 'o,
     'c: 'r,
     'b: 'c,
-    'd: 'life + 'p + 'b,
+    'd: 'life + 'b,
     const ID: u8,
     P,
     Q,
-> Scope<'app, 'life, 'q, 'h, 'p, 'o, 'r, 'c, 'b, 'd, ID, P, Q>
+> Scope<'app, 'life, 'o, 'r, 'c, 'b, 'd, ID, P, Q>
 where
     P: settings::Profile + timing::Policy,
     Q: executor::Startup,
 {
     pub(super) const fn new(
-        app: App<'app, 'life, 'q, 'h, 'p, 'o, 'r, 'c, 'b, 'd, ID, P, Q>,
+        app: App<'app, 'life, 'o, 'r, 'c, 'b, 'd, ID, P, Q>,
         port: &'o Port<'r, 'c, 'b, 'd, ID>,
         deadline: time::Duration,
     ) -> Self {
@@ -113,21 +103,10 @@ where
         'c,
         'b,
         'd,
-        bindings::Bound<
-            'o,
-            'd,
-            Port<'r, 'c, 'b, 'd, ID>,
-            Logic<'o, 'd, ID>,
-            KeyTag<ID>,
-            1,
-            failures::External<()>,
-        >,
+        &'o Port<'r, 'c, 'b, 'd, ID>,
         ID,
     > {
-        Connection::new(&mut self.app, |host| {
-            let link = host.manifold();
-            pin::Pin::new(link.get_ref().session())
-        })
+        Connection::new(self.app.root_client())
     }
 
     pub const fn port(&self) -> &'o Port<'r, 'c, 'b, 'd, ID> {

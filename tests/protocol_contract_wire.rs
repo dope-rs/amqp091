@@ -1,16 +1,12 @@
 use dope_amqp091::protocol::wire::{Write as _, Writer};
 pub mod common;
 use common::Sink;
-use dope::manifold::client::session::codec::{
-    self, Codec as _, Input, Parse, Stateless as _, staging::Policy as _,
-};
 use dope_amqp091::message::field;
 use dope_amqp091::protocol::method::{Encode as _, basic, conn};
-use dope_amqp091::protocol::wire::frame::{Codec, Fault, Inbound, Violation};
+use dope_amqp091::protocol::wire::frame::{Codec, Fault, Violation};
 use dope_amqp091::protocol::wire::text::{long, short};
-use o3::base::cell::region;
-use o3::buffer::{pool, resident::Domain, storage::Shared};
-use std::pin::Pin;
+use o3::buffer::pool;
+use std::ops::ControlFlow;
 
 #[test]
 fn owns_borrowed_frames() {
@@ -90,67 +86,49 @@ fn retains_first_failure() {
 
 #[test]
 fn rejects_bad_envelopes() {
-    let mut domain = Domain::new();
-    region::Token::scope_pinned(Pin::new(&mut domain), |token, domain| {
-        let domain = domain.get_mut();
-        let budget = domain
-            .try_budget(0, token.proof())
-            .expect("empty resident domain");
-        let codec = Codec::new(4096);
-        let plan = <Codec as codec::Codec>::Staging::plan(codec.staging()).expect("codec staging");
-        let limit = <Codec as codec::Codec>::Staging::limit(plan);
-        for (bytes, expected, count) in [
-            (
-                b"\x08\0\x01\0\0\0\0\xce".as_slice(),
-                Fault::HeartbeatChannel { channel: 1 },
-                7,
-            ),
-            (b"\x08\0\0\0\0\0\x01", Fault::HeartbeatPayload { len: 1 }, 7),
-            (
-                b"\x02\0\0\0\0\0\0\xce",
-                Fault::ContentChannel {
-                    frame_type: 2,
-                    channel: 0,
-                },
-                7,
-            ),
-            (
-                b"\x03\0\0\0\0\0\0\xce",
-                Fault::ContentChannel {
-                    frame_type: 3,
-                    channel: 0,
-                },
-                7,
-            ),
-            (
-                b"\x63\0\0\0\0\0\0",
-                Fault::Violation(Violation::UndefinedType(99)),
-                7,
-            ),
-            (
-                b"\x01\0\0\0\0\0\0\0",
-                Fault::Violation(Violation::InvalidEnd(0)),
-                8,
-            ),
-        ] {
-            let source = Shared::try_copy(bytes).expect("envelope fixture storage");
-            Input::with(&source, &budget, limit, |input| {
-                assert!(matches!(
-                    codec.parse(input),
-                    Ok(Parse::Item { head: Inbound::Fault(actual), consumed })
-                        if actual == expected && consumed.count().get() as usize == count
-                ));
-            });
-        }
-        let heartbeat =
-            Shared::try_copy(b"\x08\0\0\0\0\0\0\xce").expect("envelope fixture storage");
-        Input::with(&heartbeat, &budget, limit, |input| {
-            assert!(matches!(
-                codec.parse(input),
-                Ok(Parse::Item { head: Inbound::Heartbeat, consumed })
-                    if consumed.count().get() == 8
-            ));
-        });
-        assert_eq!(budget.resident(), 0);
-    });
+    let codec = Codec::new(4096);
+    for (bytes, expected, count) in [
+        (
+            b"\x08\0\x01\0\0\0\0\xce".as_slice(),
+            Fault::HeartbeatChannel { channel: 1 },
+            7,
+        ),
+        (b"\x08\0\0\0\0\0\x01", Fault::HeartbeatPayload { len: 1 }, 7),
+        (
+            b"\x02\0\0\0\0\0\0\xce",
+            Fault::ContentChannel {
+                frame_type: 2,
+                channel: 0,
+            },
+            7,
+        ),
+        (
+            b"\x03\0\0\0\0\0\0\xce",
+            Fault::ContentChannel {
+                frame_type: 3,
+                channel: 0,
+            },
+            7,
+        ),
+        (
+            b"\x63\0\0\0\0\0\0",
+            Fault::Violation(Violation::UndefinedType(99)),
+            7,
+        ),
+        (
+            b"\x01\0\0\0\0\0\0\0",
+            Fault::Violation(Violation::InvalidEnd(0)),
+            8,
+        ),
+    ] {
+        assert!(matches!(
+            codec.read(bytes),
+            ControlFlow::Continue((consumed, Err(actual)))
+                if actual == expected && consumed.get() == count
+        ));
+    }
+    assert!(matches!(
+        codec.read(b"\x08\0\0\0\0\0\0\xce"),
+        ControlFlow::Continue((consumed, Ok(None))) if consumed.get() == 8
+    ));
 }

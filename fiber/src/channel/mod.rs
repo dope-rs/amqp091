@@ -1,3 +1,4 @@
+use dope_amqp091::adapter::Handle;
 use dope_amqp091::adapter::channel::{Lease, Returned};
 use dope_amqp091::adapter::conn;
 use dope_amqp091::failure;
@@ -7,7 +8,7 @@ use dope_amqp091::protocol::wire::text::short;
 use dope_fiber::abi;
 
 use crate::runtime::channel::method;
-use crate::runtime::{self, ready};
+use crate::runtime::ready;
 
 pub(crate) mod access;
 pub mod basic;
@@ -36,7 +37,7 @@ pub struct Channel<
     const ID: u8,
     A = (),
 > {
-    pub(super) handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+    pub(super) handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
     pub(super) lease: Lease<'c, 'd, ID>,
     pub(super) access: A,
 }
@@ -161,7 +162,7 @@ impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, 'd: 'app + 'b, B: ?Sized, const ID:
 const _: () = assert!(
     std::mem::size_of::<Channel<'static, 'static, 'static, 'static, 'static, 'static, (), 0>>()
         == std::mem::size_of::<(
-            runtime::Handle<'static, 'static, 'static, 'static, 'static, 'static, (), 0>,
+            Handle<'static, 'static, 'static, 'static, 'static, 'static, (), 0>,
             Lease<'static, 'static, 0>,
         )>()
 );
@@ -179,7 +180,7 @@ const _: () = assert!(
             conn::Ready<'static, 0>,
         >,
     >() == std::mem::size_of::<
-        runtime::Handle<'static, 'static, 'static, 'static, 'static, 'static, (), 0>,
+        Handle<'static, 'static, 'static, 'static, 'static, 'static, (), 0>,
     >() + std::mem::size_of::<Lease<'static, 'static, 0>>()
         + std::mem::size_of::<conn::Ready<'static, 0>>()
 );

@@ -1,3 +1,4 @@
+use dope_amqp091::adapter::Handle;
 use std::mem;
 
 use dope_amqp091::adapter::{channel, conn, method};
@@ -6,7 +7,7 @@ use dope_amqp091::protocol::method::Op;
 use dope_amqp091::protocol::method::channel::Open;
 use o3::base::cell::{local, region};
 
-use crate::runtime::{self, ready};
+use crate::runtime::ready;
 
 pub(crate) struct Call<'c, 'd, const ID: u8, M> {
     lease: channel::Lease<'c, 'd, ID>,
@@ -28,12 +29,12 @@ where
 
     fn start(
         self,
-        handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+        handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
         access: local::Access<'_, region::Identity<'d>>,
         ready: conn::Ready<'d, ID>,
     ) -> Result<Self::Run, failure::Runtime<'c, 'b, 'd, ID>> {
         handle
-            .adapter
+            .adapter()
             .methods()
             .reserve(access, ready, self.lease, self.method)
     }

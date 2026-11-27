@@ -1,7 +1,6 @@
 use crate::common::amqp::wire::{Frame, Method};
 use crate::common::amqp::{Greeting, Peer};
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 use std::time::Duration;
 
@@ -57,7 +56,6 @@ fn answers_empty_challenge() {
                         .expect("challenge drive")
                         .expect("challenge");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted broker thread");
@@ -98,7 +96,6 @@ fn rejects_challenge() {
                 failure::wire::Fault::Challenge { actual }
             ) if actual.get() == b"nonce".len()));
                 },
-                recover,
                 complete,
             );
             assert!(broker.finish().is_ok(), "scripted broker thread");
@@ -168,7 +165,6 @@ fn times_out_startup_before_ready() {
                         }))
                         .expect("startup timeout drive");
                     },
-                    recover,
                     complete,
                 );
                 broker.finish().expect("scripted broker thread");
@@ -258,7 +254,6 @@ fn discards_during_close() {
                             result.expect("AMQP operation must succeed");
                         }
                     },
-                    recover,
                     complete,
                 );
                 broker.finish().expect("scripted broker thread");

@@ -1,6 +1,7 @@
+use dope_amqp091::adapter::Handle;
 use dope_amqp091::adapter::conn;
 
-use crate::runtime::{self, ready};
+use crate::runtime::ready;
 
 /// Route source selected by the channel access typestate.
 pub trait Route<'d, const ID: u8>: Copy {
@@ -10,7 +11,7 @@ pub trait Route<'d, const ID: u8>: Copy {
 
     fn source<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, B: ?Sized>(
         self,
-        handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+        handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
     ) -> Self::Source<'app, 'o, 'r, 'c, 'b, B>
     where
         'd: 'b;
@@ -24,7 +25,7 @@ impl<'d, const ID: u8> Route<'d, ID> for () {
 
     fn source<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, B: ?Sized>(
         self,
-        handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+        handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
     ) -> Self::Source<'app, 'o, 'r, 'c, 'b, B>
     where
         'd: 'b,
@@ -41,7 +42,7 @@ impl<'d, const ID: u8> Route<'d, ID> for conn::Ready<'d, ID> {
 
     fn source<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, B: ?Sized>(
         self,
-        handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+        handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
     ) -> Self::Source<'app, 'o, 'r, 'c, 'b, B>
     where
         'd: 'b,

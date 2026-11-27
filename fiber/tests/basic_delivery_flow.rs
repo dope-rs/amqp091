@@ -3,7 +3,6 @@ use crate::common::amqp::app::Endpoint;
 use crate::common::amqp::wire::{Frame, Method};
 use crate::common::cancel;
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope::manifold::timing;
@@ -152,7 +151,6 @@ fn interleaves_by_channel() {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted AMQP broker completion");
@@ -263,7 +261,6 @@ fn held_deliveries_block() {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted AMQP broker completion");
@@ -411,7 +408,6 @@ fn cancel_wakes_route() {
                     .await.expect("connection close");
             })).is_ok(), "AMQP fiber must complete");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted AMQP broker completion");

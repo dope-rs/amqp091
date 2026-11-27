@@ -12,7 +12,6 @@ use crate::common::amqp::wire::{Frame, Method};
 use crate::common::basic::{self, returned};
 use crate::common::fiber::{Pinned, poll_once};
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope_amqp091::failure;
@@ -93,7 +92,7 @@ fn rejects_content_limits() {
                                 "one transport generation produced more than one terminal cause"
                             );
                         })).is_ok(), "AMQP fiber must complete");
-                    }, recover,
+                    },
                     complete,
                 );
                 broker.finish().expect("broker");
@@ -214,7 +213,6 @@ fn wakes_fitting_channels() {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker");
@@ -336,7 +334,6 @@ fn wakes_property_waiter() {
                             .expect("close");
                     })).is_ok(), "AMQP fiber must complete");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker");
@@ -453,7 +450,6 @@ fn reuses_fragment_pool() {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker");
@@ -524,7 +520,6 @@ fn rejects_fragment_exhaustion() {
                         .expect("peer shutdown")
                         .expect("fragment failure must wake the client");
                     },
-                    recover,
                     complete,
                 );
                 broker.finish().expect("broker");
@@ -612,7 +607,6 @@ fn rejects_fragment_cycle() {
                     .expect("peer shutdown")
                     .expect("fragment cycle must wake both channels");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker");
@@ -720,7 +714,6 @@ fn rejects_resident_cycle() {
                         .expect("peer shutdown")
                         .expect("resident failure must wake the client");
                     },
-                    recover,
                     complete,
                 );
                 broker.finish().expect("broker");

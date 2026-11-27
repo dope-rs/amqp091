@@ -1,9 +1,8 @@
 use std::ops;
 
-use data::compose;
 use dope::core::driver::schedule::ready::wake;
-use dope::manifold::client::port::write::Reserve;
-use dope::net::link::egress::{Rejected, Rejection, data};
+use dope::manifold::client::port::write;
+use dope::net::link::egress::Rejection;
 use o3::base::cell::{local, region};
 use o3::buffer::pool;
 
@@ -16,7 +15,7 @@ use crate::{failure, permits};
 /// Exact borrows required to admit one regular outbound frame.
 pub(crate) struct Admission<'a, 'r, 'c, 'b, 'd, const ID: u8> {
     session: &'a shared::Root<'r, 'c, 'b, 'd, ID>,
-    transport: &'a Transport<'b, 'd, ID>,
+    transport: &'a Transport<'d, ID>,
     admissions: &'a permits::Registry<'c, 'd>,
     egress: &'a egress::Egress,
 }
@@ -135,38 +134,42 @@ impl<'a, 'r, 'c, 'b, 'd, const ID: u8> Admission<'a, 'r, 'c, 'b, 'd, ID> {
         frame: pool::Cursor,
         commit: impl FnOnce(&mut region::Token<region::Identity<'d>>, &[u8]) -> Result<R, E>,
     ) -> Result<service::Admit<R>, E> {
-        let frame = compose::Tagged::new(frame, lease);
-        let result = access.with_region(|region| {
-            let hold = self.transport.try_reserve(region, target, frame);
+        let result = 'admit: {
+            let commit = commit;
+            let region = access.into_inner();
+            let hold = self.transport.try_reserve(region, target, frame, lease);
             let hold = match hold {
-                Reserve::Item(hold) => hold,
-                Reserve::Unknown(_frame) | Reserve::Inactive(_frame) => {
-                    return Ok(service::Admit::Inactive);
-                }
-                Reserve::Rejected(_cause) => return Ok(service::Admit::Unavailable),
-                Reserve::Invalid(cause) => {
-                    let (_, cause) = Rejected::<_>::from(cause).into_parts();
-                    return Ok(service::Admit::Error(failure::Error::Egress(cause)));
-                }
-                Reserve::Empty(cause) => {
-                    let (_, cause) = cause.into_parts();
-                    return Ok(service::Admit::Error(failure::Error::Egress(
-                        Rejection::Empty(cause),
-                    )));
+                Ok(hold) => hold,
+                Err(rejected) => {
+                    let (_frame, cause) = rejected.into_parts();
+                    break 'admit Ok(match cause {
+                        write::Error::Unknown | write::Error::Inactive => service::Admit::Inactive,
+                        write::Error::Rejected(Rejection::Capacity { .. }) => {
+                            service::Admit::Unavailable
+                        }
+                        write::Error::Rejected(cause) => {
+                            service::Admit::Error(failure::Error::Egress(cause))
+                        }
+                    });
                 }
             };
             let permit = match hold.validate() {
                 Ok(permit) => permit,
-                Err(_frame) => return Ok(service::Admit::Inactive),
+                Err(_frame) => break 'admit Ok(service::Admit::Inactive),
             };
-            match permit.try_with(|region, frame| commit(region, frame.as_ref())) {
-                Ok(output) => Ok(service::Admit::Item(output)),
-                Err(rejected) => {
-                    let (_, cause) = rejected.into_parts();
+            let mut slot = permit.begin();
+            let (frame, region) = slot.parts();
+            match commit(region, frame.as_ref()) {
+                Ok(output) => {
+                    slot.publish();
+                    Ok(service::Admit::Item(output))
+                }
+                Err(cause) => {
+                    drop(slot);
                     Err(cause)
                 }
             }
-        });
+        };
         if !matches!(&result, Ok(service::Admit::Item(_))) {
             self.sync();
         }

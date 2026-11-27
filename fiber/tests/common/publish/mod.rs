@@ -1,7 +1,6 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use dope::core::driver::life::recovery;
 use dope::manifold::timing;
 use dope_amqp091::config;
 
@@ -14,10 +13,9 @@ pub const TUNE: Tune = Tune::new(1, 4096, 0);
 
 pub fn with_client(
     address: SocketAddr,
-    test: impl for<'app, 'life, 'q, 'h, 'p, 'o, 'r, 'c, 'b, 'd> FnOnce(
-        &mut Scope<'app, 'life, 'q, 'h, 'p, 'o, 'r, 'c, 'b, 'd, 0, timing::Throughput>,
+    test: impl for<'app, 'life, 'o, 'r, 'c, 'b, 'd> FnOnce(
+        &mut Scope<'app, 'life, 'o, 'r, 'c, 'b, 'd, 0, timing::Throughput>,
     ),
-    recover: impl recovery::Recover,
     finish: impl for<'owner> FnOnce(Result<(), error::Error<'owner, ()>>),
 ) {
     let channel = config::Channel::default().confirms(1);
@@ -28,20 +26,19 @@ pub fn with_client(
         Ok(config) => config.capacity(capacity),
         Err(error) => return finish(Err(error::Error::Config(error))),
     };
-    with_config(address, config, test, recover, finish)
+    with_config(address, config, test, finish)
 }
 
 pub fn with_config(
     address: SocketAddr,
     config: config::Config,
-    test: impl for<'app, 'life, 'q, 'h, 'p, 'o, 'r, 'c, 'b, 'd> FnOnce(
-        &mut Scope<'app, 'life, 'q, 'h, 'p, 'o, 'r, 'c, 'b, 'd, 0, timing::Throughput>,
+    test: impl for<'app, 'life, 'o, 'r, 'c, 'b, 'd> FnOnce(
+        &mut Scope<'app, 'life, 'o, 'r, 'c, 'b, 'd, 0, timing::Throughput>,
     ),
-    recover: impl recovery::Recover,
     finish: impl for<'owner> FnOnce(Result<(), error::Error<'owner, ()>>),
 ) {
     Endpoint::new(address, config)
-        .try_check::<timing::Throughput, _, _>(POLICY, test, recover, finish)
+        .try_check::<timing::Throughput, _, _>(POLICY, test, finish)
 }
 
 pub fn routing_key(frame: &Method) -> Result<&str, Error> {

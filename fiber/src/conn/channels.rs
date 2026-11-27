@@ -1,3 +1,4 @@
+use dope_amqp091::adapter::Handle;
 use std::mem;
 
 use dope_amqp091::adapter::conn;
@@ -6,13 +7,13 @@ use dope_fiber::abi;
 
 use crate::channel;
 use crate::channel::access::open;
-use crate::runtime::{self, ready};
+use crate::runtime::ready;
 
 /// Channel creation facet for one connection route.
 #[repr(transparent)]
 pub struct Channels<'app, 'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'app + 'b, B: ?Sized, const ID: u8>
 {
-    handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+    handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
 }
 
 impl<B: ?Sized, const ID: u8> Copy for Channels<'_, '_, '_, '_, '_, '_, B, ID> {}
@@ -26,7 +27,7 @@ impl<B: ?Sized, const ID: u8> Clone for Channels<'_, '_, '_, '_, '_, '_, B, ID> 
 impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, 'd: 'app + 'b, B: ?Sized, const ID: u8>
     Channels<'app, 'o, 'r, 'c, 'b, 'd, B, ID>
 {
-    pub(super) const fn new(handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>) -> Self {
+    pub(super) const fn new(handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>) -> Self {
         Self { handle }
     }
 

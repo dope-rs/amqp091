@@ -4,7 +4,6 @@ use crate::common::amqp::Peer;
 use crate::common::amqp::app::Endpoint;
 use crate::common::amqp::wire::Method;
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope_test::harness::peer;
@@ -72,7 +71,6 @@ fn rejects_reconnect() {
                         ))
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted broker thread");

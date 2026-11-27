@@ -1,7 +1,8 @@
+use dope_amqp091::adapter::Handle;
 use std::task;
 
 use dope::core::driver::schedule::ready::wake::fanout;
-use dope::runtime::client;
+use dope::core::client;
 use dope_amqp091::adapter::{channel, conn, consumer};
 use dope_amqp091::failure;
 use dope_amqp091::message::ack;
@@ -10,7 +11,6 @@ use dope_amqp091::protocol::{self};
 use dope_fiber::abi;
 use o3::base::cell::local;
 
-use crate::runtime;
 
 mod delivery;
 mod recv;
@@ -49,14 +49,14 @@ impl<
 > Consumer<'app, 'o, 'r, 'c, 'b, 'd, B, ID, M>
 {
     pub(crate) fn try_new(
-        handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+        handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
         ready: conn::Ready<'d, ID>,
         lease: channel::Lease<'c, 'd, ID>,
         key: protocol::ConsumerKey<consumer::Key<'o, 'd, ID>, M>,
         tag: resident::Short<'b, 'd>,
     ) -> Result<Self, failure::Runtime<'c, 'b, 'd, ID>> {
         Ok(Self {
-            lease: handle.adapter.consumers().try_bind(ready, lease, key)?,
+            lease: handle.adapter().consumers().try_bind(ready, lease, key)?,
             tag,
             bound: handle.bound(),
         })

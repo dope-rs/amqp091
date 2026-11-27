@@ -10,7 +10,6 @@ use dope_fiber::abi::{Join, Task};
 use crate::common::amqp::Peer;
 use crate::common::amqp::wire::{Method, put_short};
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope_test::harness::peer::{AcceptScript, TcpScript};
@@ -204,7 +203,6 @@ fn commits_dropped_ops() {
                         conn.control().close(ready, 200, "done").await.expect("close");
                     })).is_ok(), "AMQP fiber must complete");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("topology intent broker");
@@ -280,7 +278,7 @@ fn rejects_deleted_binding() {
                             error.error(), failure::Error::Protocol(Fault::TopologyQueue { .. })
                         )), "stale binding must preserve its generation error");
                     })).is_ok(), "AMQP fiber must complete");
-                }, recover,
+                },
                 complete,
             );
             broker.finish().expect("stale binding broker");
@@ -357,7 +355,7 @@ fn rejects_deleted_declare() {
                                 assert_eq!(held.as_ref(), name);
                             }
                         })).is_ok(), "AMQP fiber must complete");
-                    }, recover,
+                    },
                     complete,
                 );
                 broker.finish().expect("deleted redeclare broker")

@@ -9,7 +9,6 @@ use crate::common::amqp::wire::Method;
 use crate::common::amqp::{Peer, Tune};
 use crate::common::fiber::{Pinned, poll_once};
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope_test::harness::peer::AcceptScript;
@@ -188,7 +187,6 @@ fn drops_uncommitted() {
                     });
                     assert!(rt.block_on(run).is_ok(), "AMQP fiber must complete");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("transport intent broker");

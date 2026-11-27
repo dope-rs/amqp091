@@ -3,7 +3,6 @@ use dope_test::alloc;
 use crate::common::amqp::wire::Method;
 use crate::common::amqp::{Greeting, Peer};
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use std::task;
@@ -95,7 +94,7 @@ fn keeps_reason_exact() {
                         .is_ok(),
                     "AMQP fiber must complete"
                 );
-                }, recover,
+                },
                 complete,
             );
             broker.finish().expect("blocked publish broker");
@@ -189,7 +188,6 @@ fn separates_control_text_credit() {
                             } if required.get() == 8));
                         })).is_ok(), "AMQP fiber must complete");
                     },
-                    recover,
                     complete,
                 );
                 broker.finish().expect("control-text broker");
@@ -258,7 +256,6 @@ fn wakes_flow_on_close_admission() {
                         }))
                         .expect("flow wake deadline");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker completion");

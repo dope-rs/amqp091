@@ -14,15 +14,15 @@ members = ["fiber"]
 resolver = "2"
 
 [workspace.package]
-version = "0.41.0"
+version = "0.42.0"
 rust-version = "1.98"
 
 [dependencies]
-dope = "0.74"
-o3 = "0.58"
+dope = { path = "../dope/layer1/dope", version = "0.75" }
+o3 = { path = "../o3", version = "0.60" }
 
 [dev-dependencies]
-dope-test = "0.74"
+dope-test = { path = "../dope/layer2/test", version = "0.75" }
 
 [profile.release]
 panic = "abort"

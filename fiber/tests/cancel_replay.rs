@@ -9,7 +9,6 @@ use crate::common::amqp::Peer;
 use crate::common::amqp::wire::Method;
 
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 use dope_test::harness::peer::AcceptScript;
 
@@ -159,7 +158,6 @@ fn replays_without_identity() {
                     "AMQP fiber must complete"
                 );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("identity replay broker");
@@ -304,7 +302,6 @@ fn cancels_before_replay_is_ready() {
                             drop(consumers);
                         })).expect("replay cancellation drive");
                     },
-                    recover,
                     complete,
                 );
                 broker.finish().expect("replay cancellation broker");

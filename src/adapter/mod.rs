@@ -5,8 +5,10 @@ use std::mem;
 use crate::service;
 
 mod core;
+mod handle;
 mod poll;
 
+pub use handle::Handle;
 pub use poll::Poll;
 mod step;
 

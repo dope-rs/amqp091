@@ -2,7 +2,6 @@ use std::net::SocketAddr;
 use std::task;
 use std::time::Duration;
 
-use dope::core::driver::life::recovery;
 use dope::core::driver::schedule::ready::wake::fanout::Registration;
 use dope::manifold::timing;
 use dope_amqp091::adapter::channel::Lease;
@@ -27,10 +26,9 @@ pub enum Fault<E> {
 pub fn with_client(
     addr: SocketAddr,
     slots: usize,
-    test: impl for<'app, 'life, 'q, 'h, 'p, 'o, 'r, 'c, 'b, 'd> FnOnce(
-        &mut Scope<'app, 'life, 'q, 'h, 'p, 'o, 'r, 'c, 'b, 'd, 0, timing::Throughput>,
+    test: impl for<'app, 'life, 'o, 'r, 'c, 'b, 'd> FnOnce(
+        &mut Scope<'app, 'life, 'o, 'r, 'c, 'b, 'd, 0, timing::Throughput>,
     ),
-    recover: impl recovery::Recover,
     finish: impl for<'owner> FnOnce(Result<(), error::Error<'owner, ()>>),
 ) {
     let cfg = match config::Config::new("guest", "guest") {
@@ -38,7 +36,7 @@ pub fn with_client(
         Err(error) => return finish(Err(error::Error::Config(error))),
     };
     let policy = Policy::new(1, slots, Duration::from_secs(10));
-    Endpoint::new(addr, cfg).try_check::<timing::Throughput, _, _>(policy, test, recover, finish)
+    Endpoint::new(addr, cfg).try_check::<timing::Throughput, _, _>(policy, test, finish)
 }
 
 pub struct Ready<'o, 'r, 'c, 'b, 'd> {

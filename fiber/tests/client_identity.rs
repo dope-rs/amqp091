@@ -8,7 +8,6 @@ use crate::common::amqp::Peer;
 use crate::common::amqp::wire::{Method, put_short};
 
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope_amqp091::message::ack;
@@ -253,7 +252,6 @@ fn keeps_queue_identities() {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("multi anonymous queue broker");
@@ -398,7 +396,7 @@ fn restores_checked_slot() {
                             .await
                             .expect("connection close");
                     })).is_ok(), "AMQP fiber must complete");
-                }, recover,
+                },
                 complete,
             );
             broker.finish().expect("identity rollback broker");

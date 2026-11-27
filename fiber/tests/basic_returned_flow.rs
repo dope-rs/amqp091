@@ -2,7 +2,6 @@ use crate::common::amqp::Peer;
 use crate::common::amqp::app::Endpoint;
 use crate::common::amqp::wire::Frame;
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope::manifold::timing;
@@ -135,7 +134,6 @@ fn interleaves_by_channel() {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted AMQP broker completion");
@@ -252,7 +250,6 @@ fn held_returns_block() {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted AMQP broker completion");
@@ -341,7 +338,6 @@ fn return_waiter_is_exclusive() {
                         conn.control().close(ready, 200, "done").await.expect("connection close");
                     })).expect("fiber");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker completion");
@@ -457,7 +453,6 @@ fn close_wakes_return_and_flow_before_reply() {
                         conn.control().close(ready, 200, "done").await.expect("connection close");
                     })).expect("fiber");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker completion");

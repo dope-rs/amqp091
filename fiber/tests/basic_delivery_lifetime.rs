@@ -3,7 +3,6 @@ use crate::common::amqp::app::Endpoint;
 use crate::common::amqp::wire::Method;
 use crate::common::cancel;
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope::manifold::timing;
@@ -129,7 +128,6 @@ fn outlives_consumer() {
                     .await.expect("connection close");
             })).is_ok(), "AMQP fiber must complete");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted AMQP broker completion");
@@ -219,7 +217,6 @@ fn empty_ends_at_header() {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted AMQP broker completion");

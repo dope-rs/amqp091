@@ -9,7 +9,6 @@ use crate::common::amqp::{Peer, Tune};
 use crate::common::client::queue_name;
 
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope_test::harness::peer::AcceptScript;
@@ -243,7 +242,6 @@ fn restores_current_queue() {
                                 .expect("second current queue purge");
                         })).is_ok(), "AMQP fiber must complete");
                     },
-                    recover,
                     complete,
                 );
                 broker.finish().expect("channel current queue broker");
@@ -395,7 +393,6 @@ fn preserves_no_current_queue() {
                         drop(sub);
                     })).is_ok(), "AMQP fiber must complete");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("no-current queue broker");

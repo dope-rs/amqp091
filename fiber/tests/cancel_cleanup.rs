@@ -17,7 +17,6 @@ use crate::common::amqp::wire::Method;
 use crate::common::amqp::{Peer, Tune};
 use crate::common::fiber::{Pinned, poll_once};
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 use dope_test::harness::peer::TcpScript;
 
@@ -240,7 +239,6 @@ fn compensates_dropped_ops() {
                     .expect("fiber drive")
                     .expect("close after consumer cancellation");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker completion");
@@ -366,7 +364,6 @@ fn consumer_drop_precedes_unsent_close() {
                             conn.control().close(ready, 200, "done").await.expect("connection close");
                         })).expect("fiber completion");
                     },
-                    recover,
                     complete,
                 );
                 broker.finish().expect("broker");

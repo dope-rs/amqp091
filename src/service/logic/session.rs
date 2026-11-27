@@ -1,19 +1,17 @@
 use dope::core::driver::route::KeyTag;
 use dope::core::driver::schedule::clock;
-use dope::manifold::client::{self, close};
+use dope::manifold::client::close;
+use dope::manifold::network::connection::egress;
 use dope::manifold::service::bindings::endpoint::State;
-use dope::net::link::egress;
 use o3::base::cell::{local, region};
-use o3::buffer::{self, hold, pool};
+use o3::buffer::pool;
 
 use crate::failure::{self, recovery, wire};
 use crate::protocol::method;
 use crate::protocol::method::conn::CloseRef;
 use crate::protocol::wire::frame;
 use crate::protocol::wire::text::{resident, short};
-use crate::service::content::ops::{FailureOwner, Input, Ops as _};
-use crate::service::content::wait::Attempt;
-use crate::service::method::Ops as _;
+use crate::service::content::ops::{FailureOwner, Ops as _};
 use crate::service::{self, port};
 use crate::state::channel;
 use crate::state::conn::{self, phase, status};
@@ -34,14 +32,14 @@ pub(crate) trait SessionOps<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> {
     ) -> Option<R>;
     fn send_method<S: method::Encode>(
         &self,
-        out: &mut egress::Queue<'_, '_, 'd, { client::IOV_CAP }, pool::Cursor>,
+        out: &mut egress::Queue<'_, 'd, pool::Cursor>,
         region: &mut region::Token<region::Identity<'d>>,
         id: u16,
         method: &S,
     ) -> Result<(), failure::Error>;
     fn send_pair<A: method::Encode, B: method::Encode>(
         &self,
-        out: &mut egress::Queue<'_, '_, 'd, { client::IOV_CAP }, pool::Cursor>,
+        out: &mut egress::Queue<'_, 'd, pool::Cursor>,
         region: &mut region::Token<region::Identity<'d>>,
         id: u16,
         first: &A,
@@ -49,15 +47,15 @@ pub(crate) trait SessionOps<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> {
     ) -> Result<(), failure::Error>;
     fn enqueue(
         &self,
-        out: &mut egress::Queue<'_, '_, 'd, { client::IOV_CAP }, pool::Cursor>,
+        out: &mut egress::Queue<'_, 'd, pool::Cursor>,
         region: &mut region::Token<region::Identity<'d>>,
         frame: pool::Cursor,
     ) -> Result<(), failure::Error> {
-        match out.try_load(region, egress::Load::new(frame)) {
-            egress::Enqueue::Committed => Ok(()),
-            egress::Enqueue::Rejected(reject) => {
-                let (load, error) = reject.into_parts();
-                drop(load.into_inner());
+        match out.try_enqueue(region, frame) {
+            Ok(()) => Ok(()),
+            Err(reject) => {
+                let (frame, error) = reject.into_parts();
+                drop(frame);
                 service::Admission::new(self.port()).sync();
                 Err(failure::Error::Egress(error))
             }
@@ -69,7 +67,7 @@ pub(crate) trait SessionOps<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> {
         epoch: epoch::Id<'d, ID>,
         error: failure::Error<resident::Short<'b, 'd>>,
         reply: wire::Reply,
-        sink: &mut egress::Queue<'_, '_, 'd, { client::IOV_CAP }, pool::Cursor>,
+        sink: &mut egress::Queue<'_, 'd, pool::Cursor>,
         region: &mut region::Token<region::Identity<'d>>,
     );
     fn connect(
@@ -77,16 +75,10 @@ pub(crate) trait SessionOps<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> {
         epoch: epoch::Id<'d, ID>,
         state: &mut conn::Transport,
         close: &mut impl FnMut(close::Directive),
-        sink: &mut egress::Queue<'_, '_, 'd, { client::IOV_CAP }, pool::Cursor>,
+        sink: &mut egress::Queue<'_, 'd, pool::Cursor>,
         until: Option<clock::Deadline<'d>>,
         region: &mut region::Token<region::Identity<'d>>,
     );
-    fn respond<'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
-        &mut self,
-        head: frame::Inbound<'input, 'd, R>,
-        turn: Attempt<'d, ID>,
-        parts: &mut service::Turn<'_, '_, 'd, ID>,
-    ) -> Input<'d, ID>;
     fn disconnect(
         &mut self,
         epoch: epoch::Id<'d, ID>,
@@ -123,7 +115,7 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> SessionOps<'o, 'r, 'c, 'b
 
     fn send_method<S: method::Encode>(
         &self,
-        out: &mut egress::Queue<'_, '_, 'd, { client::IOV_CAP }, pool::Cursor>,
+        out: &mut egress::Queue<'_, 'd, pool::Cursor>,
         region: &mut region::Token<region::Identity<'d>>,
         id: u16,
         m: &S,
@@ -134,7 +126,7 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> SessionOps<'o, 'r, 'c, 'b
 
     fn send_pair<A: method::Encode, B: method::Encode>(
         &self,
-        out: &mut egress::Queue<'_, '_, 'd, { client::IOV_CAP }, pool::Cursor>,
+        out: &mut egress::Queue<'_, 'd, pool::Cursor>,
         region: &mut region::Token<region::Identity<'d>>,
         id: u16,
         first: &A,
@@ -153,7 +145,7 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> SessionOps<'o, 'r, 'c, 'b
         epoch: epoch::Id<'d, ID>,
         error: failure::Error<resident::Short<'b, 'd>>,
         reply: wire::Reply,
-        sink: &mut egress::Queue<'_, '_, 'd, { client::IOV_CAP }, pool::Cursor>,
+        sink: &mut egress::Queue<'_, 'd, pool::Cursor>,
         region: &mut region::Token<region::Identity<'d>>,
     ) {
         let broken_frame = matches!(&error, failure::Error::Frame(_));
@@ -228,7 +220,7 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> SessionOps<'o, 'r, 'c, 'b
         epoch: epoch::Id<'d, ID>,
         state: &mut conn::Transport,
         close: &mut impl FnMut(close::Directive),
-        sink: &mut egress::Queue<'_, '_, 'd, { client::IOV_CAP }, pool::Cursor>,
+        sink: &mut egress::Queue<'_, 'd, pool::Cursor>,
         until: Option<clock::Deadline<'d>>,
         region: &mut region::Token<region::Identity<'d>>,
     ) {
@@ -285,75 +277,6 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> SessionOps<'o, 'r, 'c, 'b
             return;
         }
         state.phase = phase::Phase::Start;
-    }
-
-    fn respond<'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
-        &mut self,
-        head: frame::Inbound<'input, 'd, R>,
-        turn: Attempt<'d, ID>,
-        parts: &mut service::Turn<'_, '_, 'd, ID>,
-    ) -> Input<'d, ID> {
-        let epoch = parts.conn_id;
-        let (valid, closing) = self.with_shared(parts.driver.region_token(), |shared| {
-            let state = shared.connection.lifecycle.status();
-            (
-                state.can_accept(epoch, status::Input::Frame),
-                state.is_closing(),
-            )
-        });
-        if !valid {
-            parts.close.request(
-                status::Retirement::Permanent
-                    .abort(close::Reason::Local(close::LocalOrigin::Superseded)),
-            );
-            return Input::Committed;
-        }
-        let result = match head {
-            frame::Inbound::Header { .. } | frame::Inbound::Body { .. } if closing => {
-                Ok(Input::Committed)
-            }
-            frame::Inbound::Method {
-                channel: id,
-                payload: body,
-            } => self.recv(id, body, closing, turn, parts),
-            frame::Inbound::Header {
-                channel: id,
-                payload: body,
-            } => self.header(id, body, turn, parts.driver.region_token()),
-            frame::Inbound::Body {
-                channel: id,
-                payload: body,
-            } => self.body(id, body, turn, parts.driver.region_token()),
-            frame::Inbound::Heartbeat => Ok(Input::Committed),
-            frame::Inbound::Fault(fault) => Err(failure::Error::Frame(fault)),
-        };
-        match result {
-            Ok(input) => input,
-            Err(error) => {
-                let mut close = |next| parts.close.request(next);
-                let region = parts.driver.region_token();
-                if parts.state.phase == phase::Phase::Ready
-                    && let Some(reply) = error.close_reply()
-                {
-                    self.start_close(
-                        &mut close,
-                        epoch,
-                        error.into(),
-                        reply,
-                        &mut parts.sink,
-                        region,
-                    );
-                    return Input::Committed;
-                }
-                self.fail_session(
-                    &mut close,
-                    FailureOwner::Immediate(epoch),
-                    recovery::Fault::session(error),
-                    region,
-                );
-                Input::Committed
-            }
-        }
     }
 
     fn disconnect(

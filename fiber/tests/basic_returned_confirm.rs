@@ -2,7 +2,6 @@ use crate::common::amqp::Peer;
 use crate::common::amqp::app::Endpoint;
 use crate::common::amqp::wire::Method;
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope::manifold::timing;
@@ -112,7 +111,6 @@ fn precedes_confirm() {
                     .expect("connection close");
             })).is_ok(), "AMQP fiber must complete");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted AMQP broker completion");

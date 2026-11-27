@@ -1,7 +1,6 @@
 use crate::common::amqp::Peer;
 use crate::common::amqp::wire::Method;
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 use std::time::Duration;
 
@@ -58,7 +57,6 @@ fn retains_close_when_egress_is_full() {
                     }), "lost broker cause: {error:?}");
                 })).expect("fiber completion");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker");
@@ -138,7 +136,7 @@ fn retains_disconnect_cause() {
                         assert_eq!((*class_id, *method_id), (0, 0));
                     }).await;
                 })).is_ok(), "AMQP fiber must complete");
-                }, recover,
+                },
                 complete,
             );
             broker.finish().expect("scripted broker thread");

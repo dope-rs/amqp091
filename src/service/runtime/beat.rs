@@ -1,4 +1,4 @@
-use std::{num, time};
+use std::{num, ops::ControlFlow, time};
 
 use dope::core::driver::schedule::{self, app, clock};
 use o3::base::cell::{local, region};
@@ -58,34 +58,36 @@ impl<'d, const ID: u8> Heartbeat<'d, ID> {
         if due.at > now {
             return;
         }
-        let Some(turn) = work.permit() else {
+        let Some(_turn) = work.permit() else {
             return;
         };
-        turn.run(|| {
-            self.deadline = next();
-            if let service::Admit::Error(error) = service::Admission::new(port).admit(
-                local::Access::new(region),
-                target,
-                None,
-                |output| frame::Encoder::new(output).heartbeat(),
-                |_| Ok(()),
-            ) {
-                port.fail(local::Access::new(region), target, error);
-            }
-        });
+        self.deadline = next();
+        if let service::Admit::Error(error) = service::Admission::new(port).admit(
+            local::Access::new(region),
+            target,
+            None,
+            |output| frame::Encoder::new(output).heartbeat(),
+            |_| Ok(()),
+        ) {
+            port.fail(local::Access::new(region), target, error);
+        }
     }
 
     pub(in crate::service) fn progress(
         &self,
         port: &port::Domain<'_, '_, '_, 'd, ID>,
         region: &region::Token<region::Identity<'d>>,
-    ) -> schedule::Progress<'d> {
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
         let Some((target, _)) = Self::beat(port, region) else {
-            return schedule::Progress::Quiescent;
+            return ControlFlow::Continue(());
         };
-        match self.deadline {
-            Some(due) if due.target == target => schedule::Progress::until(due.at),
-            _ => schedule::Progress::Runnable,
+        let Some(due) = self.deadline.filter(|due| due.target == target) else {
+            return ControlFlow::Break(());
+        };
+        if let Some(waits) = state {
+            waits.until(due.at);
         }
+        ControlFlow::Continue(())
     }
 }

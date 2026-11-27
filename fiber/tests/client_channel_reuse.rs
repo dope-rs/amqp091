@@ -7,7 +7,6 @@ use crate::common::amqp::Peer;
 use crate::common::amqp::wire::Method;
 use crate::common::fiber::{Pinned, poll_once};
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope_amqp091::failure;
@@ -94,7 +93,7 @@ fn reuses_id() {
                             .await
                             .expect("close");
                     })).is_ok(), "AMQP fiber must complete");
-                }, recover,
+                },
                 complete,
             );
             broker.finish().expect("broker");

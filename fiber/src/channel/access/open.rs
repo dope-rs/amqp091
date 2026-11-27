@@ -1,3 +1,4 @@
+use dope_amqp091::adapter::Handle;
 use std::{mem, task};
 
 use dope::core::driver::schedule::ready::wake;
@@ -6,7 +7,7 @@ use dope_amqp091::failure;
 use o3::base::cell::{local, region};
 
 use crate::channel::Channel;
-use crate::runtime::{self, ready};
+use crate::runtime::ready;
 
 pub(crate) struct Open {
     id: u16,
@@ -41,7 +42,7 @@ pub(crate) struct Run<
     const ID: u8,
     A,
 > {
-    handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+    handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
     access: A,
     open: channel::Open<'o, 'r, 'c, 'b, 'd, ID>,
 }
@@ -53,11 +54,11 @@ impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, 'd: 'app + 'b, B: ?Sized, const ID:
 
     fn start(
         self,
-        handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+        handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
         mut access: local::Access<'_, region::Identity<'d>>,
         ready: conn::Ready<'d, ID>,
     ) -> Result<Self::Run, failure::Runtime<'c, 'b, 'd, ID>> {
-        let amqp = handle.adapter;
+        let amqp = handle.adapter();
         let slot = amqp.channels().reserve(access.reborrow(), ready, self.id)?;
         let open = slot.open(amqp, access, ready)?;
         Ok(Run {
@@ -75,11 +76,11 @@ impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, 'd: 'app + 'b, B: ?Sized, const ID:
 
     fn start(
         self,
-        handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+        handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
         mut access: local::Access<'_, region::Identity<'d>>,
         ready: conn::Ready<'d, ID>,
     ) -> Result<Self::Run, failure::Runtime<'c, 'b, 'd, ID>> {
-        let amqp = handle.adapter;
+        let amqp = handle.adapter();
         let slot = amqp.channels().reserve(access.reborrow(), ready, self.id)?;
         let open = slot.open(amqp, access, ready)?;
         Ok(Run {
@@ -97,11 +98,11 @@ impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, 'd: 'app + 'b, B: ?Sized, const ID:
 
     fn start(
         self,
-        handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+        handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
         mut access: local::Access<'_, region::Identity<'d>>,
         ready: conn::Ready<'d, ID>,
     ) -> Result<Self::Run, failure::Runtime<'c, 'b, 'd, ID>> {
-        let amqp = handle.adapter;
+        let amqp = handle.adapter();
         let slot = amqp.channels().next(access.reborrow(), ready)?;
         let open = slot.open(amqp, access, ready)?;
         Ok(Run {

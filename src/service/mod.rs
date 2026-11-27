@@ -102,5 +102,4 @@ impl<const ID: u8> Spec<ID> {
     }
 }
 
-type Turn<'a, 'e, 'd, const ID: u8> =
-    turns::Parts<'a, 'e, 'd, conn::Transport, pool::Cursor, KeyTag<ID>>;
+type Turn<'a, 'd, const ID: u8> = turns::Parts<'a, 'd, conn::Transport, pool::Cursor, KeyTag<ID>>;

@@ -1,8 +1,9 @@
-use dope::runtime::client;
-use dope_amqp091::adapter;
+use dope::core::client;
+
+use crate::adapter;
 
 pub struct Handle<'app, 'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'app + 'b, B: ?Sized, const ID: u8> {
-    pub(crate) adapter: adapter::Adapter<'o, 'r, 'c, 'b, 'd, ID>,
+    adapter: adapter::Adapter<'o, 'r, 'c, 'b, 'd, ID>,
     bound: client::Bound<'app, 'd, B>,
 }
 
@@ -24,7 +25,11 @@ impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, 'd: 'app + 'b, B: ?Sized, const ID:
         Self { adapter, bound }
     }
 
-    pub(crate) const fn bound(self) -> client::Bound<'app, 'd, B> {
+    pub const fn adapter(self) -> adapter::Adapter<'o, 'r, 'c, 'b, 'd, ID> {
+        self.adapter
+    }
+
+    pub const fn bound(self) -> client::Bound<'app, 'd, B> {
         self.bound
     }
 }

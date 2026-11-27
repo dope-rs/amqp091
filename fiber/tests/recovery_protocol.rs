@@ -7,7 +7,6 @@ use crate::common::amqp::wire::Method;
 use crate::common::amqp::{Peer, Tune};
 use crate::common::recovery::client::complete;
 use crate::common::recovery::fault::raw_peer;
-use crate::common::recovery::recover;
 pub mod common;
 use std::time::Duration;
 
@@ -65,7 +64,6 @@ fn check_connection_close(trigger: Vec<u8>, max: u32, code: u16) {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted broker thread");
@@ -200,7 +198,6 @@ fn stops_replay_when_protocol_close_starts() {
                         .expect("broker shutdown")
                         .expect("replay failure observation");
                     },
-                    recover,
                     complete,
                 );
             broker.finish().expect("broker completion");
@@ -239,7 +236,6 @@ fn rejects_invalid_end() {
                 .expect("broker completion")
                 .expect("AMQP fiber must complete");
             },
-            recover,
             complete,
         );
         broker
@@ -287,7 +283,6 @@ fn stops_without_redial() {
                     ))
                 );
             },
-            recover,
             complete,
         );
         broker

@@ -1,9 +1,9 @@
 use std::num;
 
 use dope::core::driver::route::KeyTag;
-use dope::manifold::client::{self, close};
+use dope::manifold::client::close;
+use dope::manifold::network::connection::egress;
 use dope::manifold::service::bindings::endpoint::State;
-use dope::net::link::egress;
 use hold::scope;
 use o3::base::cell::{local, region};
 use o3::buffer;
@@ -71,7 +71,7 @@ pub(crate) trait Ops<'o, 'r, 'c, 'b, 'd, const ID: u8> {
         &mut self,
         start: &Start,
         state: &mut conn::Transport,
-        out: &mut egress::Queue<'_, '_, 'd, { client::IOV_CAP }, pool::Cursor>,
+        out: &mut egress::Queue<'_, 'd, pool::Cursor>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), failure::Error>;
 
@@ -79,7 +79,7 @@ pub(crate) trait Ops<'o, 'r, 'c, 'b, 'd, const ID: u8> {
         &mut self,
         tune: &Tune,
         state: &mut conn::Transport,
-        out: &mut egress::Queue<'_, '_, 'd, { client::IOV_CAP }, pool::Cursor>,
+        out: &mut egress::Queue<'_, 'd, pool::Cursor>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), failure::Error>;
 
@@ -202,7 +202,7 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> Ops<'o, 'r, 'c, 'b, 'd, I
         &mut self,
         start: &Start,
         state: &mut conn::Transport,
-        out: &mut egress::Queue<'_, '_, 'd, { client::IOV_CAP }, pool::Cursor>,
+        out: &mut egress::Queue<'_, 'd, pool::Cursor>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), failure::Error> {
         let config = self.logic().config;
@@ -248,7 +248,7 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> Ops<'o, 'r, 'c, 'b, 'd, I
         &mut self,
         tune: &Tune,
         state: &mut conn::Transport,
-        out: &mut egress::Queue<'_, '_, 'd, { client::IOV_CAP }, pool::Cursor>,
+        out: &mut egress::Queue<'_, 'd, pool::Cursor>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), failure::Error> {
         let config = self.logic().config;

@@ -21,13 +21,13 @@ pub(super) fn run<'turn, 'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>(
     let Some(target) = endpoint.with_shared(region, |shared| shared.recovery.runnable()) else {
         return;
     };
-    let Some(turn) = work.permit() else {
+    let Some(_turn) = work.permit() else {
         // A deferred plan can finish without output, even with held input or
         // no buffer. Resource pressure instead waits for an existing I/O turn.
         work.defer();
         return;
     };
-    match turn.run(|| endpoint.port().replay(local::Access::new(region), target)) {
+    match endpoint.port().replay(local::Access::new(region), target) {
         service::Admit::Item(port::Replay::Frame | port::Replay::Idle)
         | service::Admit::Inactive
         | service::Admit::Unavailable => {}

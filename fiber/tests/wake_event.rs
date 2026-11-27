@@ -4,7 +4,6 @@ use dope::core::driver::schedule;
 
 use crate::common::amqp::Peer;
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope::core::driver::schedule::ready::wake::fanout;
@@ -106,7 +105,6 @@ fn drains_budget() {
                     assert_eq!(items.len(), WIDTH);
                     assert!(items.into_iter().all(|item| item.is_ok()));
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker completion");

@@ -1,11 +1,10 @@
-use dope::core::driver::route::KeyTag;
 use dope::core::driver::schedule::clock::timer;
-use dope::core::driver::{self};
+use dope::core::{client, driver::route::KeyTag, executor::session::Session, io};
 use dope::manifold::client::port;
 use dope::manifold::client::session::{self, ingress};
+use dope::manifold::network::connection::egress::metadata::arena;
 use dope::manifold::service::bindings::{self, failures};
-use dope::net::link::egress::metadata;
-use dope::net::link::egress::metadata::arena;
+use dope::net::link::egress::lane;
 use o3::buffer::pool;
 use o3::depot;
 use o3::depot::arena::slab;
@@ -16,7 +15,7 @@ use crate::service::{self, cancel, content};
 use crate::state::channel::consumer::delivery;
 use crate::state::channel::{self, returns};
 use crate::state::shared;
-use crate::{config, failure, permits};
+use crate::{adapter, config, failure, permits};
 
 mod coord;
 mod domain;
@@ -61,19 +60,24 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Port<'r, 'c, 'b, 'd, ID> {
     }
 
     /// Runs the consumer while each borrowed AMQP storage owner remains alive.
-    pub fn try_with<C, R>(
+    pub fn try_with<'scope, 'life: 'scope, Q: 'life, Report: io::Report, R>(
         spec: service::Spec<ID>,
-        state: &mut C,
-        mut driver: impl for<'a> FnMut(&'a mut C) -> driver::Context<'a, 'd>,
-        run: impl for<'e, 'f, 'g> FnOnce(Port<'e, 'f, 'g, 'd, ID>, &mut C) -> R,
-    ) -> Result<R, service::Build> {
+        state: &mut Session<'scope, 'life, 'd, Q, Report>,
+        run: impl for<'e, 'f, 'g> FnOnce(
+            Port<'e, 'f, 'g, 'd, ID>,
+            &mut Session<'scope, 'life, 'd, Q, Report>,
+        ) -> R,
+    ) -> Result<R, service::Build>
+    where
+        'd: 'life,
+    {
         use content::pool::Pool;
         use content::wait::queue::Queue;
         use domain::egress::Egress;
 
         let service::Spec { config, plan, .. } = spec;
         let staging = plan.transport.staging;
-        let mut backing = arena::Store::try_lanes(staging.retained(), staging.capacity())
+        let backing = arena::Store::try_lanes(staging.retained(), staging.capacity())
             .map_err(service::Build::Allocation)?;
         let compact =
             pool::Pool::try_from(plan.content.compact).map_err(service::Build::Compact)?;
@@ -81,18 +85,16 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Port<'r, 'c, 'b, 'd, ID> {
             .map_err(service::Build::Allocation)?;
         let ids = resident::Pool::try_new(plan.identities).map_err(service::Build::Allocation)?;
         let (owner, budget, topology) = {
-            let context = driver(state);
+            let context = state.driver().storage();
             let budget = context
-                .storage
                 .allocator()
                 .try_budget(plan.content.bytes)
                 .map_err(service::Build::Resident)?;
             let topology = context
-                .storage
                 .allocator()
                 .try_budget(config.capacity.topology.bytes)
                 .map_err(service::Build::Resident)?;
-            (context.driver_ref(), budget, topology)
+            (context.driver(), budget, topology)
         };
         let wait = Queue::try_new(
             staging.capacity(),
@@ -126,14 +128,14 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Port<'r, 'c, 'b, 'd, ID> {
                     plan.channels.slots(),
                     owner,
                 )?;
-                let context = driver(state);
-                let link = port::Port::try_new(&mut backing, context.storage.region())
+                let context = state.driver().storage();
+                let link = port::Port::try_new(backing, context.region())
                     .map_err(service::Build::Allocation)?;
                 let session = shared::Root::try_new(
                     plan.channels,
                     queues,
                     owner,
-                    context.storage.region(),
+                    context.region(),
                     &admit,
                 )?;
                 let port = Port {
@@ -171,7 +173,7 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Port<'r, 'c, 'b, 'd, ID> {
         &self.domain
     }
 
-    pub fn capacity(&self) -> metadata::LaneCount {
+    pub fn capacity(&self) -> lane::LaneCount {
         self.domain.transport.capacity()
     }
 
@@ -184,11 +186,30 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Port<'r, 'c, 'b, 'd, ID> {
     }
 }
 
+impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> client::Provider<'d>
+    for &'o Port<'r, 'c, 'b, 'd, ID>
+{
+    type Client<'app>
+        = adapter::Handle<'app, 'o, 'r, 'c, 'b, 'd, Self, ID>
+    where
+        Self: 'app,
+        'd: 'app;
+
+    fn provide<'app>(context: client::Context<'_, 'app, 'd, Self>) -> Self::Client<'app>
+    where
+        Self: 'app,
+        'd: 'app,
+    {
+        let (provider, bound) = context.into_parts();
+        adapter::Handle::new(adapter::Adapter::new(*provider.get_ref()), bound)
+    }
+}
+
 /// The route root includes three waiter drain epochs and six cancellation groups.
 const _: () = {
     assert!(
         std::mem::size_of::<Port<'static, 'static, 'static, 'static>>()
-            == 163 * std::mem::size_of::<usize>()
+            == 162 * std::mem::size_of::<usize>()
     );
     assert!(
         std::mem::align_of::<Port<'static, 'static, 'static, 'static>>()
