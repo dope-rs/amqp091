@@ -3,7 +3,6 @@ use dope_test::alloc;
 use crate::common::amqp::Peer;
 use crate::common::amqp::wire::{Frame, Method};
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use common::publish::commit::Commit;
@@ -74,7 +73,6 @@ fn commits_without_alloc() {
                         "AMQP operation must succeed"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker completion");

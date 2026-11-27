@@ -1,7 +1,7 @@
 use std::mem;
 
 use dope::manifold::client::close;
-use dope::net::link::pool::change::opening;
+use dope::manifold::client::open as opening;
 
 use crate::failure::{self, terminal, wire};
 use crate::state::epoch;

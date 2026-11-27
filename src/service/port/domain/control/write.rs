@@ -1,9 +1,9 @@
 use std::{mem, task::Poll};
 
 use dope::manifold::client::port;
-use dope::net::link::egress::{Rejected, Rejection, data};
+use dope::net::link::egress::Rejection;
 use o3::base::cell::{local, region};
-use port::write::Reserve;
+use port::write;
 
 use crate::failure;
 use crate::service::Domain;
@@ -69,48 +69,52 @@ impl<'a, 'r, 'c, 'b, 'd, const ID: u8> Write<'a, 'r, 'c, 'b, 'd, ID> {
             Plan::Failed(cause) => return Admission::Failed(cause),
         };
         let key = next.key();
-        let frame = data::compose::Tagged::new(frame, Some(self.lease));
-        let result = access.reborrow().with_region(|region| {
-            let slot = self
-                .domain
-                .transport
-                .try_reserve(region, self.target, frame);
+        let result = 'admit: {
+            let next = next;
+            let region = access.reborrow().into_inner();
+            let slot =
+                self.domain
+                    .transport
+                    .try_reserve(region, self.target, frame, Some(self.lease));
             let slot = match slot {
-                Reserve::Item(slot) => slot,
-                Reserve::Unknown(_frame) | Reserve::Inactive(_frame) => {
-                    return Admission::Missing(freed);
-                }
-                Reserve::Rejected(_cause) => return Admission::Pending(freed),
-                Reserve::Invalid(cause) => {
-                    let (_, cause) = Rejected::<_>::from(cause).into_parts();
-                    return Admission::Failed(failure::Error::Egress(cause));
-                }
-                Reserve::Empty(cause) => {
-                    let (_, cause) = cause.into_parts();
-                    return Admission::Failed(failure::Error::Egress(Rejection::Empty(cause)));
+                Ok(slot) => slot,
+                Err(rejected) => {
+                    let (_frame, cause) = rejected.into_parts();
+                    break 'admit match cause {
+                        write::Error::Unknown | write::Error::Inactive => Admission::Missing(freed),
+                        write::Error::Rejected(Rejection::Capacity { .. }) => {
+                            Admission::Pending(freed)
+                        }
+                        write::Error::Rejected(cause) => {
+                            Admission::Failed(failure::Error::Egress(cause))
+                        }
+                    };
                 }
             };
             let slot = match slot.validate() {
                 Ok(slot) => slot,
-                Err(_frame) => return Admission::Pending(freed),
+                Err(_frame) => break 'admit Admission::Pending(freed),
             };
-            let effect = slot.try_commit(|region| {
-                self.domain
-                    .session
-                    .write(local::Access::new(region), |state| {
-                        state
-                            .routes
-                            .try_commit(self.lease, next, self.domain.content.stores())
-                    })
-            });
+            let mut slot = slot.begin();
+            let effect = self
+                .domain
+                .session
+                .write(local::Access::new(slot.token()), |state| {
+                    state
+                        .routes
+                        .try_commit(self.lease, next, self.domain.content.stores())
+                });
             match effect {
-                Ok(()) => Admission::Continue(freed),
-                Err(rejected) => {
-                    let (_, cause) = rejected.into_parts();
+                Ok(()) => {
+                    slot.publish();
+                    Admission::Continue(freed)
+                }
+                Err(cause) => {
+                    drop(slot);
                     Admission::Failed(cause)
                 }
             }
-        });
+        };
         match result {
             Admission::Pending(freed) => self.pending(access, key, freed),
             result => result,

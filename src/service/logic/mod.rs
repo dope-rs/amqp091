@@ -3,34 +3,32 @@ use dope::core::driver::route::KeyTag;
 use dope::core::driver::{self};
 use o3::buffer::pool;
 use o3::buffer::write::consume::scope;
-use policy::output;
 mod drain;
 mod replay;
 pub(in crate::service) mod session;
 
-use std::time;
+use std::{ops::ControlFlow, time};
 
 use bindings::endpoint::State;
 use dope::core::driver::schedule;
 use dope::core::driver::schedule::app::Work;
 use dope::core::driver::schedule::clock;
-use dope::core::io::socket;
+use dope::core::io::{socket, transfer};
 use dope::manifold::client::app::admit::Registered;
 use dope::manifold::client::app::connect::Full;
 use dope::manifold::client::app::failure::Controlled;
 use dope::manifold::client::app::{self, request};
 use dope::manifold::client::conn::{Activation, Id, Transmit};
+use dope::manifold::client::open as opening;
 use dope::manifold::client::session::app::drain::Ready;
-use dope::manifold::client::session::codec::{self, mode};
+use dope::manifold::client::session::codec::{self, staging};
 use dope::manifold::client::session::{policy, protocol, response, turns};
 use dope::manifold::client::{attempt, close, port};
+use dope::manifold::network::connection::egress;
 use dope::manifold::service::bindings;
-use dope::net::link::egress;
-use dope::net::link::pool::change::opening;
-use o3::base::Call;
 use o3::base::cell::{local, region};
 use o3::base::time::Positive;
-use o3::buffer::{self, hold};
+use o3::buffer::{self, hold, resident};
 use policy::admit;
 use port::error;
 
@@ -40,6 +38,7 @@ use crate::protocol::wire::frame;
 use crate::service::content::ops::{FailureOwner, Input, Ops as _};
 use crate::service::content::wait::Blocked;
 use crate::service::logic::session::SessionOps as _;
+use crate::service::method::Ops as _;
 use crate::service::{self, Port, runtime};
 use crate::state::{channel, conn, shared};
 use dope::manifold::client::session::Blocking;
@@ -69,7 +68,6 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>
     type Connect = Full;
     type ConnState = conn::Transport;
     type Failure = Controlled;
-    type Mode = mode::Discard;
     type Requests = request::Enabled;
     type Response = response::Immediate;
     type Receipt = conn::phase::Phase;
@@ -90,11 +88,11 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>
         state.phase
     }
 
-    fn received<'e>(
+    fn received(
         owner: &mut State<'o, 'd, Port<'r, 'c, 'b, 'd, ID>, Self, KeyTag<ID>, 1>,
         receipt: Self::Receipt,
         has_prefix: bool,
-        context: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, KeyTag<ID>>,
+        context: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, KeyTag<ID>>,
     ) {
         if receipt == conn::phase::Phase::Ready {
             return;
@@ -116,10 +114,10 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>
         }
     }
 
-    fn stalled<'e>(
+    fn stalled(
         owner: &mut State<'o, 'd, Port<'r, 'c, 'b, 'd, ID>, Self, KeyTag<ID>, 1>,
         cause: &dope::manifold::app::receive::Failure,
-        context: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, KeyTag<ID>>,
+        context: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, KeyTag<ID>>,
     ) -> dope::manifold::client::session::Blocking {
         use dope::manifold::app::receive::Failure;
         let resource = match cause {
@@ -136,23 +134,22 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>
             .attempt(context.conn_id, context.wake_target());
         block(owner, attempt.block(resource), context)
     }
-}
 
-impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>
-    protocol::Plain<'o, 'd, Port<'r, 'c, 'b, 'd, ID>, KeyTag<ID>, 1> for Logic<'o, 'd, ID>
-{
-    fn parse<'id, 'e, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
+    fn decode<R>(
         owner: &mut State<'o, 'd, Port<'r, 'c, 'b, 'd, ID>, Self, KeyTag<ID>, 1>,
-        input: codec::Input<'id, 'input, 'd, R>,
-        context: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, KeyTag<ID>>,
-    ) -> Result<codec::Parse<'id, frame::Inbound<'input, 'd, R>>, scope::Error>
+        _: Id<'d, KeyTag<ID>>,
+        storage: &mut R,
+        _: &mut (),
+        budget: &resident::Budget<'d>,
+        limit: staging::Limit,
+        context: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, KeyTag<ID>>,
+    ) -> codec::Step<response::Direct>
     where
-        'd: 'input,
+        R: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
     {
-        let bytes = input.as_slice();
-        let parsed = codec::Stateless::parse(&owner.logic().codec, input);
+        let bytes = storage.as_ref();
         let epoch = context.conn_id;
-        let mut parts = context.parts();
+        let parts = context.parts();
         owner.with_shared(parts.driver.region_token(), |shared| {
             let status = shared.connection.lifecycle.status();
             if !status.can_accept(epoch, conn::status::Input::Frame) {
@@ -210,41 +207,95 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>
             };
             shared.connection.input = conn::Input::Held(bound);
         });
-        parsed
-    }
-
-    fn reject<'e>(
-        owner: &mut State<'o, 'd, Port<'r, 'c, 'b, 'd, ID>, Self, KeyTag<ID>, 1>,
-        cause: scope::Error,
-        context: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, KeyTag<ID>>,
-    ) -> response::Direct {
-        let mut parts = context.parts();
-        let epoch = parts.conn_id;
-        let mut close = |plan| parts.close.request(plan);
-        owner.fail_session(
-            &mut close,
-            FailureOwner::Immediate(epoch),
-            recovery::Fault::session(failure::Error::Input(cause)),
-            parts.driver.region_token(),
-        );
-        response::Direct::Committed
-    }
-    fn deliver<'e, 'input, R: buffer::Cursor + hold::raw::Retain<'d>>(
-        owner: &mut State<'o, 'd, Port<'r, 'c, 'b, 'd, ID>, Self, KeyTag<ID>, 1>,
-        head: frame::Inbound<'input, 'd, R>,
-        context: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, KeyTag<ID>>,
-    ) -> response::Direct
-    where
-        'd: 'input,
-    {
-        let conn = context.conn_id;
-        let target = context.wake_target();
-        let attempt = owner.port().content.attempt(conn, target);
-        let input = {
-            let mut parts = context.parts();
-            owner.respond(head, attempt, &mut parts)
+        drop(parts);
+        let (count, kind) = match owner.logic().codec.read(bytes) {
+            ControlFlow::Break(required) => {
+                return codec::Step::wait(storage, limit, Some(required));
+            }
+            ControlFlow::Continue(frame) => frame,
         };
-        let delivery = match input {
+        let input = match buffer::Input::from(storage)
+            .try_prefix::<{ transfer::MAX_BYTES as u32 }>(0, count)
+        {
+            Ok(input) => input,
+            Err(cause) => return reject(owner, cause, context),
+        };
+        let conn = context.conn_id;
+        let attempt = owner.port().content.attempt(conn, context.wake_target());
+        let received = {
+            let mut parts = context.parts();
+            let (valid, closing) = owner.with_shared(parts.driver.region_token(), |shared| {
+                let state = shared.connection.lifecycle.status();
+                (
+                    state.can_accept(conn, conn::status::Input::Frame),
+                    state.is_closing(),
+                )
+            });
+            let result = if !valid {
+                parts.close.request(
+                    conn::status::Retirement::Permanent
+                        .abort(close::Reason::Local(close::LocalOrigin::Superseded)),
+                );
+                Ok(Input::Committed)
+            } else {
+                match kind {
+                    Ok(Some(frame::Kind::Header(_) | frame::Kind::Body(_))) if closing => {
+                        Ok(Input::Committed)
+                    }
+                    Ok(Some(kind)) => {
+                        let payload =
+                            match input.try_plan(budget, frame::HEADER_LEN..count.get() - 1) {
+                                Ok(payload) => payload,
+                                Err(cause) => {
+                                    drop(parts);
+                                    return reject(owner, scope::Error::Range(cause), context);
+                                }
+                            };
+                        match kind {
+                            frame::Kind::Method(channel) => {
+                                owner.recv(channel, payload, closing, attempt, &mut parts)
+                            }
+                            frame::Kind::Header(channel) => {
+                                owner.header(channel, payload, attempt, parts.driver.region_token())
+                            }
+                            frame::Kind::Body(channel) => {
+                                owner.body(channel, payload, attempt, parts.driver.region_token())
+                            }
+                        }
+                    }
+                    Ok(None) => Ok(Input::Committed),
+                    Err(fault) => Err(failure::Error::Frame(fault)),
+                }
+            };
+            match result {
+                Ok(received) => received,
+                Err(error) => {
+                    let mut close = |next| parts.close.request(next);
+                    let region = parts.driver.region_token();
+                    if parts.state.phase == conn::phase::Phase::Ready
+                        && let Some(reply) = error.close_reply()
+                    {
+                        owner.start_close(
+                            &mut close,
+                            conn,
+                            error.into(),
+                            reply,
+                            &mut parts.sink,
+                            region,
+                        );
+                    } else {
+                        owner.fail_session(
+                            &mut close,
+                            FailureOwner::Immediate(conn),
+                            recovery::Fault::session(error),
+                            region,
+                        );
+                    }
+                    Input::Committed
+                }
+            }
+        };
+        let delivery = match received {
             Input::Committed => response::Direct::Committed,
             Input::Blocked(blocked) => match block(owner, blocked, context) {
                 Blocking::Registered => response::Direct::RetryInput,
@@ -265,14 +316,44 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>
                 }
             });
         }
-        delivery
+        codec::Step::item(input, delivery)
+    }
+
+    fn decode_eof<R>(
+        _: &mut State<'o, 'd, Port<'r, 'c, 'b, 'd, ID>, Self, KeyTag<ID>, 1>,
+        _: &mut (R, ()),
+        _: &resident::Budget<'d>,
+        _: staging::Limit,
+        _: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, KeyTag<ID>>,
+    ) -> Result<codec::Finish<response::Direct>, response::Direct>
+    where
+        R: buffer::Cursor + hold::raw::Retain<'d> + buffer::raw::Consume,
+    {
+        Ok(codec::Finish::Empty)
     }
 }
 
-fn block<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, 'e, const ID: u8>(
+fn reject<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>(
+    owner: &mut State<'o, 'd, Port<'r, 'c, 'b, 'd, ID>, Logic<'o, 'd, ID>, KeyTag<ID>, 1>,
+    cause: scope::Error,
+    context: &mut turns::Context<'_, 'd, conn::Transport, pool::Cursor, KeyTag<ID>>,
+) -> codec::Step<response::Direct> {
+    let mut parts = context.parts();
+    let epoch = parts.conn_id;
+    let mut close = |plan| parts.close.request(plan);
+    owner.fail_session(
+        &mut close,
+        FailureOwner::Immediate(epoch),
+        recovery::Fault::session(failure::Error::Input(cause)),
+        parts.driver.region_token(),
+    );
+    codec::Step::rejected(response::Direct::Committed)
+}
+
+fn block<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>(
     owner: &mut State<'o, 'd, Port<'r, 'c, 'b, 'd, ID>, Logic<'o, 'd, ID>, KeyTag<ID>, 1>,
     blocked: Blocked<'d, ID>,
-    context: &mut turns::Context<'_, 'e, 'd, conn::Transport, pool::Cursor, KeyTag<ID>>,
+    context: &mut turns::Context<'_, 'd, conn::Transport, pool::Cursor, KeyTag<ID>>,
 ) -> Blocking {
     match owner.port().content.register(blocked) {
         Ok(()) => Blocking::Registered,
@@ -321,65 +402,38 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>
         service::Admission::new(owner.root().domain()).sync();
     }
 
-    fn flush<'w, W: dope::net::wire::Spec + 'w>(
+    fn flush<'w, W: dope::manifold::network::wire::Spec + 'w>(
+        owner: &mut State<'o, 'd, Port<'r, 'c, 'b, 'd, ID>, Self, KeyTag<ID>, 1>,
+        context: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, KeyTag<ID>>,
+        input: dope::manifold::client::session::Input,
         _: &W::Connection<'w, KeyTag<ID>>,
-    ) -> Option<
-        impl for<'a, 'x, 'y, 'z> Call<
-            output::BoundArgs<
-                'a,
-                'x,
-                'y,
-                'z,
-                'o,
-                'd,
-                Port<'r, 'c, 'b, 'd, ID>,
-                Self,
-                KeyTag<ID>,
-                1,
-            >,
-        >,
-    > {
-        Some(
-            |(owner, context, input): output::BoundArgs<
-                '_,
-                '_,
-                '_,
-                '_,
-                'o,
-                'd,
-                Port<'r, 'c, 'b, 'd, ID>,
-                Self,
-                KeyTag<ID>,
-                1,
-            >| {
-                let epoch = context.conn_id;
-                let received = context.state.received;
-                let ready = owner.with_shared(context.region(), |shared| {
-                    if !shared
-                        .connection
-                        .lifecycle
-                        .status()
-                        .can_accept(epoch, conn::status::Input::Frame)
-                    {
-                        return false;
-                    }
-                    shared
-                        .connection
-                        .input
-                        .settle(input, shared.routes.generation(), received)
-                });
-                if ready {
-                    owner.port().admission().wake_credit();
-                    owner.port().coordination().waiters().wake_flow();
-                }
-                service::Admission::new(owner.root().domain()).sync();
-            },
-        )
+    ) {
+        let epoch = context.conn_id;
+        let received = context.state.received;
+        let ready = owner.with_shared(context.region(), |shared| {
+            if !shared
+                .connection
+                .lifecycle
+                .status()
+                .can_accept(epoch, conn::status::Input::Frame)
+            {
+                return false;
+            }
+            shared
+                .connection
+                .input
+                .settle(input, shared.routes.generation(), received)
+        });
+        if ready {
+            owner.port().admission().wake_credit();
+            owner.port().coordination().waiters().wake_flow();
+        }
+        service::Admission::new(owner.root().domain()).sync();
     }
 
     fn cancel(
         owner: &State<'o, 'd, Port<'r, 'c, 'b, 'd, ID>, Self, KeyTag<ID>, 1>,
-        payload: Self::Send,
+        payload: o3::mem::slot::Occupied<'_, Self::Send>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         drop(payload);
@@ -392,11 +446,11 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>
 {
     type Activation = Registered;
 
-    fn connect<'e>(
+    fn connect(
         owner: &mut State<'o, 'd, Port<'r, 'c, 'b, 'd, ID>, Self, KeyTag<ID>, 1>,
         _: attempt::Completion<'_, 'd, KeyTag<ID>>,
         _: socket::Addr,
-        mut ctx: turns::Startup<'_, 'e, 'd, Self::ConnState, Self::Send, KeyTag<ID>>,
+        mut ctx: turns::Startup<'_, 'd, Self::ConnState, Self::Send, KeyTag<ID>>,
     ) {
         let epoch = ctx.connection();
         let until = ctx.lifetime.expires_at();
@@ -419,7 +473,7 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>
         owner: &mut State<'o, 'd, Port<'r, 'c, 'b, 'd, ID>, Self, KeyTag<ID>, 1>,
         _: attempt::Completion<'_, 'd, KeyTag<ID>>,
         cause: opening::Exhaustion,
-        driver: &mut driver::Context<'_, 'd>,
+        driver: &mut driver::Local<'d>,
     ) {
         let change = owner.with_shared(driver.region_token(), |shared| shared.reject(Some(cause)));
         if change == conn::Change::Applied {
@@ -469,10 +523,10 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>
         }
     }
 
-    fn io_fail<'e>(
+    fn io_fail(
         owner: &mut State<'o, 'd, Port<'r, 'c, 'b, 'd, ID>, Self, KeyTag<ID>, 1>,
         errno: Errno,
-        context: &mut turns::Context<'_, 'e, 'd, Self::ConnState, Self::Send, KeyTag<ID>>,
+        context: &mut turns::Context<'_, 'd, Self::ConnState, Self::Send, KeyTag<ID>>,
     ) {
         let mut parts = context.parts();
         let epoch = parts.conn_id;
@@ -491,14 +545,14 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>
         context: &mut turns::Retirement<'_, 'turn, 'd>,
     ) -> egress::Cleared {
         let (work, region) = context.parts();
-        owner
-            .root()
-            .domain()
-            .transport
-            .retire(conn, work, region, |tagged| {
-                let (frame, _) = tagged.into_parts();
-                drop(frame);
-            })
+        let mut drain = match owner.root().domain().transport.retire(conn, work, region) {
+            ControlFlow::Break(done) => return done,
+            ControlFlow::Continue(drain) => drain,
+        };
+        while let o3::mem::quota::Admission::Item(frame) = drain.take() {
+            drop(frame);
+        }
+        drain.finish()
     }
 
     fn quarantine(
@@ -544,7 +598,7 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>
             State<'o, 'd, Port<'r, 'c, 'b, 'd, ID>, Self, KeyTag<ID>, 1>,
         >,
     ) {
-        let reason = context.reason();
+        let reason = *context.reason();
         let (drained, _, region) = context.into_parts();
         owner.disconnect(drained.connection(), reason, region);
     }
@@ -553,35 +607,38 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>
 impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>
     policy::Requests<'o, 'd, Port<'r, 'c, 'b, 'd, ID>, KeyTag<ID>, 1> for Logic<'o, 'd, ID>
 {
-    fn drain<'e>(
+    fn drain(
         owner: &State<'o, 'd, Port<'r, 'c, 'b, 'd, ID>, Self, KeyTag<ID>, 1>,
-        requests: &mut request::Requests<'_, '_, 'e, 'd, Self::Send, KeyTag<ID>>,
+        requests: &mut request::Requests<'_, '_, 'd, Self::Send, KeyTag<ID>>,
         _: &mut region::Token<region::Identity<'d, 1>>,
     ) {
         let endpoint = owner;
-        owner.root().domain().transport.drain_tagged(
-            requests,
-            |region, auth| match auth {
-                None => true,
-                Some(lease) => endpoint.with_shared(region, |shared| {
-                    match shared
-                        .routes
-                        .project(lease, |route| route.channel.control().phase)
-                    {
-                        Some(
-                            channel::Phase::Opening
-                            | channel::Phase::Open
-                            | channel::Phase::Closing,
-                        ) => true,
-                        Some(channel::Phase::Closed) | None => false,
-                    }
-                }),
-            },
-            |rejected| {
-                let (frame, _) = rejected.into_parts();
-                drop(frame);
-            },
-        );
+        if let Some(mut pause) = owner.root().domain().transport.pause(requests) {
+            while let Some((tag, mut head)) = pause.head() {
+                let accepted = match tag {
+                    None => true,
+                    Some(lease) => endpoint.with_shared(head.region(), |shared| {
+                        matches!(
+                            shared
+                                .routes
+                                .project(lease, |route| route.channel.control().phase),
+                            Some(
+                                channel::Phase::Opening
+                                    | channel::Phase::Open
+                                    | channel::Phase::Closing
+                            )
+                        )
+                    }),
+                };
+                if !(if accepted {
+                    head.advance()
+                } else {
+                    head.discard()
+                }) {
+                    break;
+                }
+            }
+        }
         service::Admission::new(endpoint.port()).sync();
     }
 }
@@ -617,14 +674,15 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>
         owner: &State<'o, 'd, Port<'r, 'c, 'b, 'd, ID>, Self, KeyTag<ID>, 1>,
         region: &region::Token<region::Identity<'d>>,
         _: clock::Clock<'_, 'd>,
-    ) -> schedule::Progress<'d> {
+        state: Option<&mut schedule::Waits<'d>>,
+    ) -> ControlFlow<()> {
         let endpoint = owner;
         let coord = endpoint.port().coordination();
         if coord.waiters().has_pending()
             || endpoint.port().admission().has_pending()
             || coord.cancellations.has_pending()
         {
-            return schedule::Progress::Runnable;
+            return ControlFlow::Break(());
         }
         if endpoint
             .port()
@@ -634,9 +692,9 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>
             })
             && endpoint.port().replay_available()
         {
-            return schedule::Progress::Runnable;
+            return ControlFlow::Break(());
         }
-        owner.logic().heartbeat.progress(endpoint.port(), region)
+        owner.logic().heartbeat.progress(endpoint.port(), region, state)
     }
 
     fn inbound(

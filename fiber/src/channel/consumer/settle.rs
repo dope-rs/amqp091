@@ -1,6 +1,6 @@
 use std::{mem, task};
 
-use dope::runtime::client;
+use dope::core::client;
 use dope_amqp091::adapter::consumer::{self, Error};
 use dope_fiber::{abi, context};
 use o3::base::cell::local;

@@ -8,7 +8,6 @@ use crate::common::amqp::Peer;
 use crate::common::amqp::wire::{Frame, Method};
 
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope_amqp091::failure;
@@ -78,7 +77,6 @@ fn rejects_partial_response_before_reusing_method() {
                         )), "{:?}", error.error());
                     })).expect("fiber");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker");
@@ -138,7 +136,6 @@ fn rejects_partial_close_reply_before_close_admission() {
                         )), "{:?}", error.error());
                     })).expect("fiber");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker");
@@ -214,7 +211,6 @@ fn rejects_invalid_frames() {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker");

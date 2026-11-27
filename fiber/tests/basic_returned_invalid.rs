@@ -2,7 +2,6 @@ use crate::common::amqp::Peer;
 use crate::common::amqp::app::{Endpoint, plan};
 use crate::common::amqp::wire::{Frame, Method};
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope::manifold::timing;
@@ -72,7 +71,6 @@ fn incomplete_closes_505() {
                     conn.observe().retired(ready.epoch()).await.expect("protocol close retirement");
                 })).is_ok(), "AMQP fiber must complete");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted AMQP broker completion");
@@ -136,7 +134,6 @@ fn wrong_class_closes_502() {
                     conn.observe().retired(ready.epoch()).await.expect("protocol close retirement");
                 })).is_ok(), "AMQP fiber must complete");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted AMQP broker completion");
@@ -193,7 +190,6 @@ fn duplicate_before_retry() {
                         conn.observe().retired(ready.epoch()).await.expect("protocol close retirement");
                     })).is_ok(), "AMQP fiber must complete");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted AMQP broker completion");
@@ -241,7 +237,6 @@ fn unbound_body_closes_502() {
                         conn.observe().retired(ready.epoch()).await.expect("protocol close retirement");
                     })).is_ok(), "AMQP fiber must complete");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted AMQP broker completion");

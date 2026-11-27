@@ -2,20 +2,21 @@ use std::ops::ControlFlow;
 use std::{env, net};
 
 use dope::core::driver::life::creation::Attempt;
-use dope::core::driver::life::recovery;
+use dope::core::driver::life::domain::Teardown;
 use dope::core::driver::settings;
 use dope::core::driver::settings::claim::Needs;
 use dope::core::io::Reclaimed;
-use dope::manifold::app::Host;
 use dope::manifold::app::env::Bundle;
 use dope::manifold::service::{health, sync};
 use dope::manifold::{service, timing};
 use dope::net::tcp::Tcp;
-use dope::net::wire::{Identity, domain};
-use dope::runtime::executor;
-use dope::runtime::executor::session;
+use dope::manifold::network::wire::{Identity, domain};
+use dope::core::executor;
+use dope::core::executor::session;
 use dope_amqp091::config;
 use dope_amqp091::service::{Port, Spec, app};
+use dope_test::reclaim::Events;
+use dope_test::scope::Run;
 
 use crate::common::amqp::app::error::Error;
 use crate::common::amqp::app::{Policy, Scope, vars};
@@ -76,21 +77,19 @@ impl<Q: executor::Build> Endpoint<Q> {
     pub(crate) fn try_check<P, R, Done>(
         self,
         policy: Policy,
-        run: impl for<'app, 'life, 'q, 'h, 'p, 'o, 'r, 'c, 'b, 'd> FnOnce(
-            &mut Scope<'app, 'life, 'q, 'h, 'p, 'o, 'r, 'c, 'b, 'd, 0, P, Q::Shutdown>,
+        run: impl for<'app, 'life, 'o, 'r, 'c, 'b, 'd> FnOnce(
+            &mut Scope<'app, 'life, 'o, 'r, 'c, 'b, 'd, 0, P, Q::Shutdown>,
         ) -> R,
-        recover: impl recovery::Recover,
         finish: impl for<'owner> FnOnce(Result<R, Error<'owner, R, Q::Shutdown>>) -> Done,
     ) -> Done
     where
         P: settings::Profile + timing::Policy,
     {
-        let mut reports = Vec::new();
+        let mut reports = Events::default();
         let result = self.enter::<P, _, _>(
             policy,
             run,
-            |event| reports.push(event),
-            recover,
+            &mut reports,
             |result| match result {
                 Ok(value) => ControlFlow::Continue((finish, value)),
                 Err(error) => ControlFlow::Break(finish(Err(error))),
@@ -99,10 +98,10 @@ impl<Q: executor::Build> Endpoint<Q> {
         match result {
             ControlFlow::Break(done) => done,
             ControlFlow::Continue((finish, value)) => {
-                if matches!(reports.as_slice(), [] | [Reclaimed::Shutdown]) {
+                if matches!(reports.0.as_slice(), [] | [Reclaimed::Shutdown]) {
                     finish(Ok(value))
                 } else {
-                    finish(Err(Error::Reports(reports)))
+                    finish(Err(Error::Reports(reports.0)))
                 }
             }
         }
@@ -111,11 +110,10 @@ impl<Q: executor::Build> Endpoint<Q> {
     fn enter<P, R, Done>(
         self,
         policy: Policy,
-        test: impl for<'app, 'life, 'q, 'h, 'p, 'o, 'r, 'c, 'b, 'd> FnOnce(
-            &mut Scope<'app, 'life, 'q, 'h, 'p, 'o, 'r, 'c, 'b, 'd, 0, P, Q::Shutdown>,
+        test: impl for<'app, 'life, 'o, 'r, 'c, 'b, 'd> FnOnce(
+            &mut Scope<'app, 'life, 'o, 'r, 'c, 'b, 'd, 0, P, Q::Shutdown>,
         ) -> R,
-        report: impl FnMut(Reclaimed),
-        recover: impl recovery::Recover,
+        report: &mut Events,
         finish: impl for<'owner> FnOnce(Result<R, Error<'owner, R, Q::Shutdown>>) -> Done,
     ) -> Done
     where
@@ -146,49 +144,44 @@ impl<Q: executor::Build> Endpoint<Q> {
             Err(error) => return finish(Err(error)),
         };
         let mut creation = Attempt::new();
-        let executor = match self.shutdown.try_build(&mut creation, config) {
+        let generation = match self.shutdown.try_build(&mut creation, config) {
             Ok(executor) => executor,
             Err(error) => return finish(Err(Error::Executor(error))),
         };
         let mut outcome = session::Completion::new();
-        executor.run(|active| {
-            let result = active
-                .enter_with(
-                    |mut runtime| {
-                        Port::try_with(
-                            spec,
-                            &mut runtime,
-                            session::Scope::driver,
-                            |port, runtime| {
-                                let setup = port.bind(());
-                                let backoff = runtime.hash_state(health::Domain::DEFAULT);
-                                plan.into_inner()
+        let mut teardown = Teardown::default();
+        let result = executor::enter(
+            generation,
+            &mut teardown,
+            (),
+            Run::new(|_, mut runtime| {
+                Port::try_with(
+                    spec,
+                    &mut runtime,
+                    |port, runtime| {
+                        let setup = port.bind(());
+                        let backoff = dope::runtime::random::HashState::new(
+                            &runtime.driver(), health::Domain::DEFAULT,
+                        );
+                        let host = plan.into_inner()
                             .bind(domain::Local::new(Identity), backoff)
-                            .install::<_, _, sync::Preserve, _, Bundle<Tcp, Identity, P>, 1, _, _>(
+                            .prepare::<_, _, sync::Preserve, _, Bundle<Tcp, Identity, P>, 1>(
                                 setup,
                                 snapshot,
-                                runtime,
-                                session::Scope::driver,
-                                |host, runtime| {
-                                    runtime.with_app(&mut outcome, Host::new(host), |app| {
-                                        test(&mut Scope::new(
-                                            app,
-                                            &port,
-                                            policy.deadline,
-                                        ))
-                                    })
-                                },
-                            )
-                            },
-                        )
+                                &mut runtime.driver(),
+                            )?;
+                        Ok(runtime.with_app(&mut outcome, host, |app| {
+                            test(&mut Scope::new(app, &port, policy.deadline))
+                        }))
                     },
-                    recovery::Policy::new(report, recover),
                 )
-                .map_err(Error::Domain)
-                .and_then(|result| result.map_err(Error::Storage))
-                .and_then(|result| result.map_err(Error::Install))
-                .and_then(|result| result.map_err(Error::App));
-            finish(result)
-        })
+            }),
+            report,
+        )
+        .map_err(Error::Domain)
+        .and_then(|result| result.map_err(Error::Storage))
+        .and_then(|result| result.map_err(Error::Install))
+        .and_then(|result| result.map_err(Error::App));
+        finish(result)
     }
 }

@@ -30,7 +30,7 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Root<'r, 'c, 'b, 'd, ID> {
         access: local::Read<'_, region::Identity<'d>>,
         f: impl FnOnce(&shared::Session<'r, 'c, 'b, 'd, ID>) -> R,
     ) -> R {
-        self.session.read(access, f)
+        f(access.into_inner().borrow(&self.session))
     }
 
     pub(crate) fn write<R>(
@@ -38,13 +38,12 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Root<'r, 'c, 'b, 'd, ID> {
         access: local::Access<'_, region::Identity<'d>>,
         f: impl for<'a> FnOnce(&mut shared::Edit<'a, 'r, 'c, 'b, 'd, ID>) -> R,
     ) -> R {
-        self.session.write(access, |session| {
-            let mut state = shared::Edit {
-                connection: &mut session.connection,
-                recovery: &mut session.recovery,
-                routes: session.routes.edit(self.queues),
-            };
-            f(&mut state)
-        })
+        let session = access.into_inner().borrow_mut(&self.session);
+        let mut state = shared::Edit {
+            connection: &mut session.connection,
+            recovery: &mut session.recovery,
+            routes: session.routes.edit(self.queues),
+        };
+        f(&mut state)
     }
 }

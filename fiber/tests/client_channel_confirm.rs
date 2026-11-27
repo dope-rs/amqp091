@@ -8,7 +8,6 @@ use crate::common::amqp::app::plan;
 use crate::common::amqp::wire::{Frame, Method};
 use crate::common::fiber::{Pinned, poll_once};
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope_amqp091::failure;
@@ -104,7 +103,7 @@ fn closes_pending_confirms() {
                         assert_eq!(current.await.expect("current confirmation"), protocol::Confirmation::Ack);
                         conn.control().close(ready, 200, "done").await.expect("connection close");
                     })).is_ok(), "AMQP fiber must complete");
-                }, recover,
+                },
                 complete,
             );
             broker.finish().expect("channel-close confirm broker");
@@ -223,7 +222,7 @@ fn preserves_tag_sequence() {
                         .is_ok(),
                         "AMQP fiber must complete"
                     );
-                    }, recover,
+                    },
                     complete,
                 );
                 broker.finish().expect("confirm sequence broker");
@@ -374,7 +373,7 @@ fn reclaims_bulk_capacity() {
                         .is_ok(),
                         "AMQP fiber must complete"
                     );
-                }, recover,
+                },
                 complete,
             );
             broker.finish().expect("zero-tag bulk confirm broker");

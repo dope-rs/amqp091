@@ -1,10 +1,11 @@
+use dope_amqp091::adapter::Handle;
 use std::mem;
 
 use dope_amqp091::adapter::{channel, conn, publish};
 use dope_amqp091::failure;
 use o3::base::cell::{local, region};
 
-use crate::runtime::{self, ready};
+use crate::runtime::ready;
 
 pub(crate) struct Send<
     'exchange,
@@ -51,12 +52,12 @@ impl<
 
     fn start(
         self,
-        handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+        handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
         access: local::Access<'_, region::Identity<'d>>,
         ready: conn::Ready<'d, ID>,
     ) -> Result<Self::Run, failure::Runtime<'c, 'b, 'd, ID>> {
         handle
-            .adapter
+            .adapter()
             .publish()
             .send(access.read(), ready, self.lease, self.req)
     }
@@ -82,12 +83,12 @@ impl<
 
     fn start(
         self,
-        handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+        handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
         access: local::Access<'_, region::Identity<'d>>,
         ready: conn::Ready<'d, ID>,
     ) -> Result<Self::Run, failure::Runtime<'c, 'b, 'd, ID>> {
         handle
-            .adapter
+            .adapter()
             .publish()
             .confirm(access.read(), ready, self.lease, self.req)
     }

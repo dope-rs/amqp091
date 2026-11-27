@@ -1,6 +1,6 @@
 use std::{mem, task};
 
-use dope::runtime::client;
+use dope::core::client;
 use dope_amqp091::adapter::consumer;
 use dope_amqp091::failure;
 use dope_amqp091::message::ack;

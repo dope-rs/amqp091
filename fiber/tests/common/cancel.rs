@@ -2,7 +2,6 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::time::Duration;
 
-use dope::core::driver::life::recovery;
 use dope::manifold::timing;
 use dope_amqp091::config;
 
@@ -40,14 +39,13 @@ impl<H> Split<H> {
 pub fn with_client(
     address: SocketAddr,
     config: config::Config,
-    test: impl for<'app, 'life, 'q, 'h, 'p, 'o, 'r, 'c, 'b, 'd> FnOnce(
-        &mut Scope<'app, 'life, 'q, 'h, 'p, 'o, 'r, 'c, 'b, 'd, 0, timing::Throughput>,
+    test: impl for<'app, 'life, 'o, 'r, 'c, 'b, 'd> FnOnce(
+        &mut Scope<'app, 'life, 'o, 'r, 'c, 'b, 'd, 0, timing::Throughput>,
     ),
-    recover: impl recovery::Recover,
     finish: impl for<'owner> FnOnce(Result<(), error::Error<'owner, ()>>),
 ) {
     Endpoint::new(address, config)
-        .try_check::<timing::Throughput, _, _>(POLICY, test, recover, finish)
+        .try_check::<timing::Throughput, _, _>(POLICY, test, finish)
 }
 
 pub fn frame(channel: u16, tag: &str) -> Result<Vec<u8>, Error> {

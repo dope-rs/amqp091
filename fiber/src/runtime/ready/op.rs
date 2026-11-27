@@ -1,12 +1,12 @@
+use dope_amqp091::adapter::Handle;
 use std::{mem, task};
 
-use dope::runtime::client;
+use dope::core::client;
 use dope_amqp091::adapter::{Poll as _, conn};
 use dope_amqp091::{adapter, failure};
 use dope_fiber::{abi, context};
 use o3::base::cell::{local, region};
 
-use crate::runtime;
 use crate::runtime::ready::Source;
 
 pub(crate) trait Start<
@@ -24,7 +24,7 @@ pub(crate) trait Start<
 
     fn start(
         self,
-        handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+        handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
         access: local::Access<'_, region::Identity<'d>>,
         ready: conn::Ready<'d, ID>,
     ) -> Result<Self::Run, failure::Runtime<'c, 'b, 'd, ID>>;

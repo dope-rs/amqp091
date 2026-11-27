@@ -9,7 +9,6 @@ use crate::common::amqp::Peer;
 use crate::common::amqp::wire::Method;
 use crate::common::fiber::Pinned;
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope_amqp091::failure;
@@ -93,7 +92,6 @@ fn reserves_inflight_slot() {
                         retained.await.expect("retained exchange");
                     })).is_ok(), "AMQP fiber must complete");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker");
@@ -195,7 +193,6 @@ fn retains_queue_slot() {
                         assert!(result.is_ok(), "reuse freed slot");
                     })).is_ok(), "AMQP fiber must complete");
                 },
-                recover,
                 complete,
             );
             assert!(broker.finish().is_ok(), "queue reservation broker");

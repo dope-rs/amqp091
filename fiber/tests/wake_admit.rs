@@ -3,7 +3,6 @@ use dope::core::driver::schedule;
 use crate::common::amqp::Peer;
 use crate::common::amqp::wire::Method;
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use common::wake::Flow;
@@ -127,7 +126,6 @@ fn drains_disconnect() {
                     assert!(shared.is_some());
                     drop(guard);
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker completion");

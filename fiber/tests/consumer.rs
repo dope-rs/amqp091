@@ -2,7 +2,6 @@ use crate::common::amqp::app::{Endpoint, Policy};
 use crate::common::amqp::wire::{Method, put_short};
 use crate::common::amqp::{Peer, Tune};
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use std::time::Duration;
@@ -74,7 +73,7 @@ fn retains_collision() {
                     drop(again);
                     assert!(matches!(error.error(), failure::Error::ConsumerCollision { tag, .. } if tag.as_ref() == "shared"));
                 })).expect("fiber");
-            }, recover, complete);
+            }, complete);
             broker.finish().expect("broker completion");
         },
     ).expect("broker");
@@ -164,7 +163,7 @@ fn retains_names() {
                     });
                     assert_eq!(counts, [0; 4]);
                 })).expect("fiber");
-            }, recover, complete);
+            }, complete);
             broker.finish().expect("broker completion");
         },
     ).expect("broker");
@@ -245,7 +244,6 @@ fn close_wakes_consumer() {
                         conn.control().close(ready, 200, "done").await.expect("connection close");
                     })).expect("fiber");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker completion");
@@ -369,7 +367,6 @@ fn rejects_foreign_channel_key() {
                         conn.control().close(ready, 200, "done").await.expect("connection close");
                     })).expect("fiber");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker completion");

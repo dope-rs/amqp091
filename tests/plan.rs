@@ -1,15 +1,16 @@
 use std::time;
 
-use dope::core::driver::life::{creation::Attempt, recovery};
+use dope::core::driver::life::{creation::Attempt, domain};
 use dope::core::driver::route::KeyTag;
 use dope::manifold::network::client::topology::plan;
 use dope::manifold::network::client::topology::plan::Spec;
 use dope::net::link::egress;
-use dope::runtime::executor::{Executor, session};
+use dope::core::executor::{self, Build as _};
 use dope_amqp091::service::{Port, app::Plan};
 use dope_amqp091::{config, service};
+use dope_test::reclaim::Events;
+use dope_test::scope::Run;
 
-use crate::common::recover;
 pub mod common;
 use common::settings::{config, profile};
 
@@ -66,31 +67,34 @@ fn bounds_channel_stores() {
                 .egress(config::Egress::new(4, 4096)),
         );
     let mut attempt = Attempt::new();
-    let executor = Executor::new(&mut attempt, profile())
+    let generation = ().try_build(&mut attempt, profile())
         .map_err(|error| format!("{:?}", error.kind()))
         .expect("executor creation");
     let plan = (service::Spec::<0>::try_new(config, 1, 4)).expect("valid AMQP storage plan");
-    let mut reports = Vec::new();
-    executor.run(|active| {
-        let result = active.enter_with(
-            |mut runtime| {
-                Port::try_with(plan, &mut runtime, session::Scope::driver, |port, _| {
-                    assert_eq!(
-                        port.capacity().count().get(),
-                        1,
-                        "transport connection count"
-                    );
-                })
-            },
-            recovery::Policy::new(|event| reports.push(event), recover),
-        );
-        assert!(
-            reports.is_empty(),
-            "storage fixture performed I/O: {reports:?}"
-        );
-        assert!(
-            matches!(result, Ok(Ok(()))),
-            "AMQP storage allocation with bounded channels"
-        );
-    });
+    let mut reports = Events::default();
+    let mut teardown = domain::Teardown::default();
+    let result = executor::enter(
+        generation,
+        &mut teardown,
+        (),
+        Run::new(|_, mut runtime| {
+            Port::try_with(plan, &mut runtime, |port, _| {
+                assert_eq!(
+                    port.capacity().count().get(),
+                    1,
+                    "transport connection count"
+                );
+            })
+        }),
+        &mut reports,
+    );
+    assert!(
+        reports.0.is_empty(),
+        "storage fixture performed I/O: {:?}",
+        reports.0
+    );
+    assert!(
+        matches!(result, Ok(Ok(()))),
+        "AMQP storage allocation with bounded channels"
+    );
 }

@@ -4,7 +4,7 @@ use dope::core::driver::schedule::ready::wake::{fanout, queue, table};
 use dope::manifold::app::receive;
 use dope::manifold::client::close;
 use dope::manifold::client::conn::Transmit;
-use dope::net::link::event;
+use dope::manifold::network::connection::event;
 use o3::buffer::hold;
 use o3::buffer::resident::staging::reserve;
 use o3::buffer::storage::provided::account;

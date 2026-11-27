@@ -3,7 +3,6 @@ use crate::common::amqp::wire::Method;
 use crate::common::client::queue_name;
 use crate::common::recovery::broker::{consume_ok, queue_declare_ok, tagged};
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use std::time::Duration;
@@ -264,7 +263,6 @@ fn follows_active_queue() {
                     });
                     assert!(rt.block_on(run).is_ok(), "AMQP fiber must complete");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted broker");

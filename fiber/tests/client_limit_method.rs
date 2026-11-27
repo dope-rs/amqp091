@@ -11,7 +11,6 @@ use crate::common::amqp::app::{Endpoint, Policy};
 use crate::common::amqp::wire::Method;
 use crate::common::fiber::{Pinned, poll_once};
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope_amqp091::adapter::publish;
@@ -87,7 +86,7 @@ fn drop_releases_capacity() {
                         .is_ok(),
                         "AMQP fiber must complete"
                     );
-                }, recover,
+                },
                 complete,
             );
             broker.finish().expect("broker");
@@ -182,7 +181,6 @@ fn queues_after_stream() {
                             .expect("close");
                     })).is_ok(), "AMQP fiber must complete");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker");
@@ -290,7 +288,6 @@ fn drop_quarantines_borrow() {
                 }).await;
                 })).is_ok(), "AMQP fiber must complete");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("publish cancellation broker");
@@ -372,7 +369,6 @@ fn abort_discards_partial_publish() {
                         .expect("broker completion")
                         .expect("AMQP fiber must complete");
                     },
-                    recover,
                     complete,
                 );
             broker.finish().expect("publish abort broker");

@@ -4,7 +4,6 @@ use crate::common::amqp::Peer;
 use crate::common::amqp::app::{Endpoint, Policy};
 use crate::common::amqp::wire::Method;
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use std::time::Duration;
@@ -193,7 +192,6 @@ fn keeps_generation() {
                     .expect("AMQP operation must succeed");
                     assert_eq!(reply.message_count, 0);
                 },
-                recover,
                 complete,
             );
             broker
@@ -307,7 +305,6 @@ fn closes_abandoned_open_before_new_method() {
                             }
                         })).expect("fiber drive");
                     },
-                    recover,
                     complete,
                 );
                 broker.finish().expect("broker");
@@ -417,7 +414,6 @@ fn releases_abandoned_channel_after_confirm_failure() {
                         assert!(matches!(cause.error(), failure::Error::Disconnected(_)));
                     })).expect("fiber drive");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker");
@@ -566,7 +562,6 @@ fn wakes_publish_after_notified_waiter_is_cancelled() {
                         result.expect("publish waiter completion");
                     }
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("publish cancellation broker");
@@ -692,7 +687,6 @@ fn keeps_publish_credit_while_close_waits_for_input() {
                         }
                     })).expect("fiber drive");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker");
@@ -797,7 +791,6 @@ fn consumes_once() {
                         .expect("the reused slot must retain its own response");
                     assert_eq!(reply.message_count, 11);
                 },
-                recover,
                 complete,
             );
             assert!(matches!(broker.finish(), Ok(Ok(()))));
@@ -906,7 +899,6 @@ fn drops_unbound_consumer() {
                         })).expect("flow after cancel acknowledgement");
                     }
                 },
-                recover,
                 complete,
             );
             broker

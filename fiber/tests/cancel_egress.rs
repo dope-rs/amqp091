@@ -10,7 +10,6 @@ use crate::common::amqp::Peer;
 use crate::common::amqp::wire::Method;
 
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope_test::harness::peer::TcpScript;
@@ -137,7 +136,6 @@ fn cancels_when_full() {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker completion");

@@ -8,7 +8,6 @@ use crate::common::amqp::app::Endpoint;
 use crate::common::amqp::wire::{Frame, Method};
 
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use common::client::Redial;
@@ -60,7 +59,7 @@ fn rejects_scoped_method() {
                         .is_ok(),
                         "AMQP fiber must complete"
                     );
-                }, recover,
+                },
                 complete,
             );
             broker.finish().expect("broker");
@@ -105,7 +104,7 @@ fn rejects_heartbeat() {
                         .is_ok(),
                         "AMQP fiber must complete"
                     );
-                }, recover,
+                },
                 complete,
             );
             broker.finish().expect("broker");
@@ -154,7 +153,7 @@ fn rejects_unknown_channel() {
                         .is_ok(),
                         "AMQP fiber must complete"
                     );
-                }, recover,
+                },
                 complete,
             );
             broker.finish().expect("unknown channel flow broker");
@@ -184,7 +183,6 @@ fn rejects_server_version() {
                 .expect("broker completion")
                 .expect("AMQP fiber must complete");
             },
-            recover,
             complete,
         );
         assert!(
@@ -248,7 +246,6 @@ fn rejects_coalesced_handshake() {
                         }))
                         .expect("AMQP fiber");
                     },
-                    recover,
                     complete,
                 );
                 broker.finish().expect("broker");
@@ -283,7 +280,6 @@ fn rejects_retained_method() {
                 .expect("broker completion")
                 .expect("AMQP fiber must complete");
             },
-            recover,
             complete,
         );
         let (sent, closed, redial) = broker
@@ -326,7 +322,6 @@ fn rejects_handshake_flow() {
                 .expect("broker completion")
                 .expect("AMQP fiber must complete");
             },
-            recover,
             complete,
         );
         let (sent, closed, redial) = broker
@@ -365,7 +360,6 @@ fn rejects_server_locale() {
                 .expect("broker completion")
                 .expect("AMQP fiber must complete");
             },
-            recover,
             complete,
         );
         assert!(
@@ -413,7 +407,6 @@ fn close_is_terminal() {
                 .expect("broker completion")
                 .expect("AMQP fiber must complete");
             },
-            recover,
             complete,
         );
         assert!(
@@ -453,7 +446,6 @@ fn close_loss_is_terminal() {
                 .expect("broker completion")
                 .expect("AMQP fiber must complete");
             },
-            recover,
             complete,
         );
         assert!(

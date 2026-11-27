@@ -1,7 +1,6 @@
 use crate::common::amqp::wire::{Frame, Method};
 use crate::common::amqp::{Greeting, Peer, Tune};
 use crate::common::recovery::client::complete as finish;
-use crate::common::recovery::recover;
 pub mod common;
 use std::time::Duration;
 
@@ -62,7 +61,6 @@ fn honors_negotiated_heartbeat_deadlines() {
                             }).await;
                         })).expect("peer shutdown").expect("heartbeat drive");
                     },
-                    recover,
                     finish,
                 );
                 broker.finish().expect("heartbeat peer");
@@ -214,7 +212,6 @@ fn readies_after_replay() {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 finish,
             );
             broker.finish().expect("scripted broker thread");

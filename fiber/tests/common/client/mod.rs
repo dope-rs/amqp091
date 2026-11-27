@@ -5,7 +5,6 @@ use dope_test::harness::peer;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use dope::core::driver::life::recovery;
 use dope::manifold::timing;
 use dope_amqp091::config;
 use dope_test::harness::peer::Stream;
@@ -25,14 +24,13 @@ pub const TUNE: Tune = Tune::new(16, 131_072, 0);
 pub fn with(
     address: SocketAddr,
     config: config::Config,
-    test: impl for<'app, 'life, 'q, 'h, 'p, 'o, 'r, 'c, 'b, 'd> FnOnce(
-        &mut Scope<'app, 'life, 'q, 'h, 'p, 'o, 'r, 'c, 'b, 'd, 0, timing::Throughput>,
+    test: impl for<'app, 'life, 'o, 'r, 'c, 'b, 'd> FnOnce(
+        &mut Scope<'app, 'life, 'o, 'r, 'c, 'b, 'd, 0, timing::Throughput>,
     ),
-    recover: impl recovery::Recover,
     finish: impl for<'owner> FnOnce(Result<(), error::Error<'owner, ()>>),
 ) {
     Endpoint::new(address, config)
-        .try_check::<timing::Throughput, _, _>(POLICY, test, recover, finish)
+        .try_check::<timing::Throughput, _, _>(POLICY, test, finish)
 }
 
 pub fn queue_declare_ok_frame(channel: u16, name: &[u8]) -> Result<Vec<u8>, Error> {

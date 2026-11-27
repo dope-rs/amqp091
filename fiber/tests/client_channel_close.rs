@@ -9,7 +9,6 @@ use crate::common::amqp::wire::{Frame, Method, put_short};
 use crate::common::basic::{self, returned};
 use crate::common::fiber::{Pinned, poll_once};
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope_amqp091::failure;
@@ -97,7 +96,6 @@ fn close_drains_or_releases_pending_rpc() {
                             conn.control().close(ready, 200, "done").await.expect("close connection");
                         })).expect("fiber completion");
                     },
-                    recover,
                     complete,
                 );
                 broker.finish().expect("broker");
@@ -173,7 +171,6 @@ fn cancelled_unsent_close_preserves_inbound_content() {
                         conn.control().close(ready, 200, "done").await.expect("connection close");
                     })).expect("fiber completion");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker");
@@ -280,7 +277,7 @@ fn waits_for_channel_credit() {
                         }
                         close.await.expect("close after outbound credit release");
                     })).is_ok(), "AMQP fiber must complete");
-                }, recover,
+                },
                 complete,
             );
             broker.finish().expect("broker");
@@ -374,7 +371,7 @@ fn waits_for_conn_credit() {
                         .is_ok(),
                         "AMQP fiber must complete"
                     );
-                }, recover,
+                },
                 complete,
             );
             broker.finish().expect("broker");
@@ -438,7 +435,7 @@ fn server_is_terminal() {
                         .is_ok(),
                         "AMQP fiber must complete"
                     );
-                }, recover,
+                },
                 complete,
             );
             broker.finish().expect("broker");

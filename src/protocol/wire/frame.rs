@@ -1,12 +1,9 @@
-use std::{cell, mem, num};
+use std::{cell, mem, num, ops::ControlFlow};
 
 use codec::staging::Buffered;
-use dope::core::io::transfer;
 use dope::manifold::client::session::codec;
 use o3::buffer;
-use o3::buffer::hold::scope::Deferred;
 use o3::buffer::resident::staging;
-use o3::buffer::write::consume::scope;
 
 use crate::protocol::wire::Write;
 
@@ -43,23 +40,6 @@ impl Channel {
     }
 }
 
-pub enum Inbound<'input, 'd, R: buffer::Cursor> {
-    Method {
-        channel: u16,
-        payload: Deferred<'input, 'd, R>,
-    },
-    Header {
-        channel: Channel,
-        payload: Deferred<'input, 'd, R>,
-    },
-    Body {
-        channel: Channel,
-        payload: Deferred<'input, 'd, R>,
-    },
-    Heartbeat,
-    Fault(Fault),
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
     FrameTooLarge { size: u64, max: u32 },
@@ -76,8 +56,8 @@ pub enum Violation {
 }
 
 #[derive(Clone, Copy)]
-enum Kind {
-    Method,
+pub enum Kind {
+    Method(u16),
     Header(Channel),
     Body(Channel),
 }
@@ -97,134 +77,100 @@ impl Codec {
         self.max.set(max);
     }
 
-    fn fault<'id, 'input, 'd, R: buffer::Cursor>(
-        fault: Fault,
-        consumed: scope::End<'id, { transfer::MAX_BYTES as u32 }>,
-    ) -> codec::Parse<'id, Inbound<'input, 'd, R>> {
-        codec::Parse::Item {
-            head: Inbound::Fault(fault),
-            consumed,
-        }
+    pub fn read(
+        &self,
+        bytes: &[u8],
+    ) -> ControlFlow<usize, (num::NonZero<usize>, Result<Option<Kind>, Fault>)> {
+        let Some(header) = bytes.first_chunk::<HEADER_LEN>() else {
+            return ControlFlow::Break(HEADER_LEN);
+        };
+        let tag = header[0];
+        let channel = u16::from_be_bytes([header[1], header[2]]);
+        let wire = u32::from_be_bytes([header[3], header[4], header[5], header[6]]);
+        let wire_len = u64::from(wire) + OVERHEAD as u64;
+        let (count, kind) = 'frame: {
+            if wire_len > u64::from(self.max.get()) {
+                break 'frame (
+                    HEADER_LEN,
+                    Err(Fault::FrameTooLarge {
+                        size: wire_len,
+                        max: self.max.get(),
+                    }),
+                );
+            }
+            let kind = match tag {
+                Type::METHOD => Some(Kind::Method(channel)),
+                Type::HEADER | Type::BODY => {
+                    let Some(channel) = Channel::new(channel) else {
+                        break 'frame (
+                            HEADER_LEN,
+                            Err(Fault::ContentChannel {
+                                frame_type: tag,
+                                channel,
+                            }),
+                        );
+                    };
+                    Some(if tag == Type::HEADER {
+                        Kind::Header(channel)
+                    } else {
+                        Kind::Body(channel)
+                    })
+                }
+                Type::HEARTBEAT => {
+                    if channel != 0 {
+                        break 'frame (HEADER_LEN, Err(Fault::HeartbeatChannel { channel }));
+                    }
+                    if wire != 0 {
+                        break 'frame (HEADER_LEN, Err(Fault::HeartbeatPayload { len: wire }));
+                    }
+                    None
+                }
+                other => {
+                    break 'frame (
+                        HEADER_LEN,
+                        Err(Fault::Violation(Violation::UndefinedType(other))),
+                    );
+                }
+            };
+            let total = wire_len as usize;
+            let Some(&end_byte) = bytes.get(total - END_LEN) else {
+                return ControlFlow::Break(total);
+            };
+            if end_byte != Type::END {
+                break 'frame (
+                    total,
+                    Err(Fault::Violation(Violation::InvalidEnd(end_byte))),
+                );
+            }
+            (total, Ok(kind))
+        };
+        ControlFlow::Continue((num::NonZero::<usize>::MIN.saturating_add(count - 1), kind))
     }
 }
 
 impl codec::Codec for Codec {
-    type Head<'input, 'd, R: buffer::Cursor>
-        = Inbound<'input, 'd, R>
-    where
-        R: 'input,
-        'd: 'input;
-    type Error = scope::Error;
     type Staging = Buffered;
+    type State<'d> = ();
+    type Storage<S> = S;
 
     fn staging(&self) -> Result<staging::Plan, staging::Error> {
         const WARM: usize = 16 * 1024;
         let limit = self.max.get() as usize;
         staging::Plan::new(limit.min(WARM), limit)
     }
-}
 
-impl codec::Stateless for Codec {
-    fn parse<'id, 'input, 'd, R: buffer::Cursor>(
-        &self,
-        buf: codec::Input<'id, 'input, 'd, R>,
-    ) -> Result<codec::Parse<'id, Self::Head<'input, 'd, R>>, Self::Error>
-    where
-        'd: 'input,
-    {
-        let Some(bytes) = buf.as_slice().first_chunk::<HEADER_LEN>() else {
-            return Ok(match buf.need_to(HEADER_LEN) {
-                Some(need) => codec::Parse::More(need),
-                None => codec::Parse::CapacityExhausted,
-            });
-        };
-        let header = buf.try_consumed(num::NonZero::<usize>::MIN.saturating_add(HEADER_LEN - 1))?;
-        let tag = bytes[0];
-        let channel = u16::from_be_bytes([bytes[1], bytes[2]]);
-        let wire = u32::from_be_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]);
-        let wire_len = u64::from(wire) + OVERHEAD as u64;
-        if wire_len > u64::from(self.max.get()) {
-            return Ok(Self::fault(
-                Fault::FrameTooLarge {
-                    size: wire_len,
-                    max: self.max.get(),
-                },
-                header,
-            ));
-        }
-        let kind = match tag {
-            Type::METHOD => Some(Kind::Method),
-            Type::HEADER => {
-                let Some(channel) = Channel::new(channel) else {
-                    return Ok(Self::fault(
-                        Fault::ContentChannel {
-                            frame_type: tag,
-                            channel,
-                        },
-                        header,
-                    ));
-                };
-                Some(Kind::Header(channel))
-            }
-            Type::BODY => {
-                let Some(channel) = Channel::new(channel) else {
-                    return Ok(Self::fault(
-                        Fault::ContentChannel {
-                            frame_type: tag,
-                            channel,
-                        },
-                        header,
-                    ));
-                };
-                Some(Kind::Body(channel))
-            }
-            Type::HEARTBEAT => {
-                if channel != 0 {
-                    return Ok(Self::fault(Fault::HeartbeatChannel { channel }, header));
-                }
-                if wire != 0 {
-                    return Ok(Self::fault(Fault::HeartbeatPayload { len: wire }, header));
-                }
-                None
-            }
-            other => {
-                return Ok(Self::fault(
-                    Fault::Violation(Violation::UndefinedType(other)),
-                    header,
-                ));
-            }
-        };
-        let len = wire as usize;
-        let total = wire_len as usize;
-        let Some(end_byte) = buf.as_slice().get(total - END_LEN) else {
-            return Ok(match buf.need_to(total) {
-                Some(need) => codec::Parse::More(need),
-                None => codec::Parse::CapacityExhausted,
-            });
-        };
-        let consumed = buf.try_consumed(num::NonZero::<usize>::MIN.saturating_add(total - 1))?;
-        let end_byte = *end_byte;
-        if end_byte != Type::END {
-            return Ok(Self::fault(
-                Fault::Violation(Violation::InvalidEnd(end_byte)),
-                consumed,
-            ));
-        }
-        let Some(kind) = kind else {
-            return Ok(codec::Parse::Item {
-                head: Inbound::Heartbeat,
-                consumed,
-            });
-        };
-        let payload = buf
-            .try_plan(HEADER_LEN..HEADER_LEN + len)
-            .map_err(scope::Error::Range)?;
-        let head = match kind {
-            Kind::Method => Inbound::Method { channel, payload },
-            Kind::Header(channel) => Inbound::Header { channel, payload },
-            Kind::Body(channel) => Inbound::Body { channel, payload },
-        };
-        Ok(codec::Parse::Item { head, consumed })
+    fn state<'d>(&self, _: o3::buffer::resident::Budget<'d>) {}
+
+    fn storage<'d, S>(&self, source: S, _: &()) -> S {
+        source
+    }
+
+    fn source<S: buffer::raw::Source>(storage: &S) -> &S {
+        storage
+    }
+
+    fn edit<S>(storage: &mut S) -> codec::storage::Edit<'_, S> {
+        codec::storage::Edit::new(storage)
     }
 }
 

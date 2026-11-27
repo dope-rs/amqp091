@@ -2,7 +2,6 @@ use std::thread;
 
 use crate::common::amqp::{Greeting, Peer, app::Endpoint};
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 use std::time::Duration;
 
@@ -116,7 +115,6 @@ fn owns_deadline() {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted broker thread");

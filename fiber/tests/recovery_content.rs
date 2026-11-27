@@ -1,7 +1,6 @@
 use crate::common::amqp::Peer;
 use crate::common::amqp::wire::{Frame, Method};
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope_test::harness::peer;
@@ -75,7 +74,7 @@ fn rejects_partial_body_credit_cycle() {
                     let (need, spare) = credit.into_parts();
                     assert_eq!((need.get(), spare), (4, 3));
                 })).expect("peer shutdown").expect("body credit failure completes");
-            }, recover, complete);
+            }, complete);
             broker.finish().expect("scripted broker");
         },
     ).expect("body credit peer");
@@ -146,7 +145,6 @@ fn rejects_early_method() {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted broker thread");
@@ -268,7 +266,6 @@ fn accepts_empty_fragment() {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted broker thread");

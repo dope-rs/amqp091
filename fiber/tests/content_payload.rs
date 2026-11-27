@@ -1,7 +1,6 @@
 use crate::common::amqp::Peer;
 use crate::common::amqp::wire::Method;
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use common::basic::returned;
@@ -88,7 +87,7 @@ fn preserves_owners() {
                     third.release();
                     conn.control().close(ready, 200, "done").await.expect("close");
                 })).expect("fiber");
-                }, recover,
+                },
                 complete,
             );
             broker.finish().expect("broker completion");
@@ -164,7 +163,6 @@ fn empty_needs_no_credit() {
                     }))
                     .expect("fiber");
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker completion");

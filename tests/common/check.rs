@@ -1,13 +1,15 @@
 use std::convert::Infallible;
 
 use dope::core::driver::life::creation::Attempt;
-use dope::core::driver::life::{domain, recovery};
+use dope::core::driver::life::domain;
 use dope::core::driver::settings;
 use dope::core::io::Reclaimed;
-use dope::runtime::executor::{Executor, create};
+use dope::core::executor::{self, Build as _, create};
 use dope_amqp091::service::{Build, Port, Spec};
 use dope_amqp091::{config, failure};
 use dope_test::alloc::{Activity, Tracker};
+use dope_test::reclaim::Events;
+use dope_test::scope::Run;
 
 pub struct Check(pub Option<usize>);
 
@@ -43,50 +45,50 @@ fn config() -> Result<config::Config, failure::Error> {
 impl Check {
     pub fn build<R>(
         self,
-        recover: impl recovery::Recover,
         finish: impl for<'a> FnOnce(Result<((Result<usize, Build>, usize), Activity), Error<'a>>) -> R,
     ) -> R {
         let settings = settings::Config::for_profile::<Profile>();
         let mut creation = Attempt::new();
-        let executor = match Executor::new(&mut creation, settings) {
+        let generation = match ().try_build(&mut creation, settings) {
             Ok(executor) => executor,
             Err(cause) => return finish(Err(Error::Executor(cause.kind()))),
         };
-        let mut reports = Vec::new();
-        executor.run(|active| {
-            let output = active.enter_with(
-                |mut session| {
-                    Tracker::activity(|| {
-                        let config = config()?;
-                        let spec = Spec::<0>::try_new(config, 1, 1)?;
-                        let run = || {
-                            Port::try_with(
-                                spec,
-                                &mut session,
-                                |session| session.driver(),
-                                |port, _| port.capacity().count().get(),
-                            )
-                        };
-                        Ok::<_, failure::Error>(Tracker::count(|| match self.0 {
-                            Some(index) => Tracker::fail_after(index, run),
-                            None => run(),
-                        }))
-                    })
-                },
-                recovery::Policy::new(|event| reports.push(event), recover),
-            );
-            if !reports.is_empty() {
-                return finish(Err(Error::Reports(reports)));
-            }
-            let (output, activity) = match output {
-                Ok(output) => output,
-                Err(cause) => return finish(Err(Error::Domain(cause.cause()))),
-            };
-            finish(
-                output
-                    .map(|output| (output, activity))
-                    .map_err(Error::Config),
-            )
-        })
+        let mut reports = Events::default();
+        let mut teardown = domain::Teardown::default();
+        let output = executor::enter(
+            generation,
+            &mut teardown,
+            (),
+            Run::new(|_, mut session| {
+                Tracker::activity(|| {
+                    let config = config()?;
+                    let spec = Spec::<0>::try_new(config, 1, 1)?;
+                    let run = || {
+                        Port::try_with(
+                            spec,
+                            &mut session,
+                            |port, _| port.capacity().count().get(),
+                        )
+                    };
+                    Ok::<_, failure::Error>(Tracker::count(|| match self.0 {
+                        Some(index) => Tracker::fail_after(index, run),
+                        None => run(),
+                    }))
+                })
+            }),
+            &mut reports,
+        );
+        if !reports.0.is_empty() {
+            return finish(Err(Error::Reports(reports.0)));
+        }
+        let (output, activity) = match output {
+            Ok(output) => output,
+            Err(cause) => return finish(Err(Error::Domain(cause.cause()))),
+        };
+        finish(
+            output
+                .map(|output| (output, activity))
+                .map_err(Error::Config),
+        )
     }
 }

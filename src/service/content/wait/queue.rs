@@ -3,7 +3,7 @@ use std::marker;
 use dope::core::driver;
 use dope::core::driver::route::KeyTag;
 use dope::manifold::client::conn;
-use dope::net::link::egress::metadata;
+use dope::net::link::egress::lane;
 use o3::alloc;
 use o3::base::marker::ThreadBound;
 use o3::buffer::resident;
@@ -24,7 +24,7 @@ pub(in crate::service) struct Queue<'d, const ID: u8> {
 
 impl<'d, const ID: u8> Queue<'d, ID> {
     pub(in crate::service) fn try_new(
-        capacity: metadata::LaneCount,
+        capacity: lane::LaneCount,
         bytes: usize,
         fragments: capacity::Count,
         resident: resident::Budget<'d>,

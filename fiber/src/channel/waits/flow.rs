@@ -1,3 +1,4 @@
+use dope_amqp091::adapter::Handle;
 use std::task;
 
 use dope::core::driver::schedule::ready::wake::fanout;
@@ -6,7 +7,6 @@ use dope_amqp091::failure;
 use dope_fiber::{abi, context};
 use o3::base::cell::local;
 
-use crate::runtime;
 
 pub(crate) struct Flow<
     'app,
@@ -18,7 +18,7 @@ pub(crate) struct Flow<
     B: ?Sized,
     const ID: u8,
 > {
-    handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+    handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
     lease: channel::Lease<'c, 'd, ID>,
     state: fanout::Registration<'o, 'd>,
     progress: fanout::Registration<'o, 'd>,
@@ -28,7 +28,7 @@ impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, 'd: 'app + 'b, B: ?Sized, const ID:
     Flow<'app, 'o, 'r, 'c, 'b, 'd, B, ID>
 {
     pub(in crate::channel) fn new(
-        handle: runtime::Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
+        handle: Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>,
         lease: channel::Lease<'c, 'd, ID>,
     ) -> Self {
         Self {
@@ -48,7 +48,7 @@ impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, 'd: 'app + 'b, B: ?Sized, const ID:
     fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
         let (self_, mut cx) = call.into_parts();
         let this = self_.get_mut();
-        let conn = this.handle.adapter;
+        let conn = this.handle.adapter();
         let wake = cx.as_ref().completion();
         let mut local = local::Access::new(cx.as_mut().region_token());
         let ready = task::ready!(conn.connection().observe().poll_ready(

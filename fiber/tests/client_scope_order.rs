@@ -8,7 +8,6 @@ use crate::common::amqp::Peer;
 use crate::common::amqp::wire::{Method, put_short};
 
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope_amqp091::message::ack;
@@ -165,7 +164,6 @@ fn replays_dependency_first() {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("cross-channel dependency broker");

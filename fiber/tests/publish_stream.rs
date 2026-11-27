@@ -3,7 +3,6 @@ use dope_test::alloc;
 use crate::common::amqp::Peer;
 use crate::common::amqp::wire::{Frame, Method};
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use std::time::Duration;
@@ -152,7 +151,7 @@ fn stale_drop_keeps_stream() {
                 assert!(matches!(error.error(), dope_amqp091::failure::Error::Capacity(
                     dope_amqp091::failure::wire::Capacity::Method)));
                 })).is_ok(), "AMQP fiber must complete");
-                }, recover,
+                },
                 complete,
             );
             broker.finish().expect("stream reconnect broker");

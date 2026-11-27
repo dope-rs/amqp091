@@ -1,4 +1,3 @@
-use crate::common::recover;
 pub mod common;
 use common::check::Check;
 use dope_amqp091::message::field::view;
@@ -107,7 +106,7 @@ fn retains_config() {
 #[test]
 fn port_build_is_atomic() {
     let ((result, attempts), state) =
-        Check(None).build(recover, |result| result.expect("port build fixture"));
+        Check(None).build(|result| result.expect("port build fixture"));
     assert_eq!(result.expect("counting build"), 1);
     assert!(attempts > 0, "port build must exercise the allocator");
     assert_eq!(
@@ -118,7 +117,7 @@ fn port_build_is_atomic() {
 
     for index in 0..attempts {
         let ((result, _), state) =
-            Check(Some(index)).build(recover, |result| result.expect("port allocation fixture"));
+            Check(Some(index)).build(|result| result.expect("port allocation fixture"));
         assert!(result.is_err(), "allocation {index} was not propagated");
         assert_eq!(
             state.allocated_bytes, state.deallocated_bytes,

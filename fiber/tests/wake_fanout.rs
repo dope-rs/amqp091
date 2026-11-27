@@ -2,7 +2,6 @@ use dope_test::alloc;
 
 use crate::common::amqp::Peer;
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use common::wake::progress::{Phase, Progress};
@@ -64,7 +63,6 @@ fn stays_allocation_free() {
                     assert_eq!(alloc, (0, 0));
                     assert!(items.into_iter().all(|item| item.is_ok()));
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker completion");

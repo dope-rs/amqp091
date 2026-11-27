@@ -8,7 +8,6 @@ use crate::common::amqp::Peer;
 use crate::common::amqp::wire::{Method, put_short};
 
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 
 use dope_amqp091::failure;
@@ -149,7 +148,6 @@ fn replays_after_retry() {
                         "AMQP fiber must complete"
                     );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("broker thread panicked");
@@ -221,7 +219,7 @@ fn rejects_stale_ready() {
                         .is_ok(),
                         "AMQP fiber must complete"
                     );
-                }, recover,
+                },
                 complete,
             );
             broker.finish().expect("stale-ready broker");

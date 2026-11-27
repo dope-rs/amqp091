@@ -1,7 +1,6 @@
 use crate::common::amqp::Peer;
 use crate::common::amqp::wire::Method;
 use crate::common::recovery::client::complete;
-use crate::common::recovery::recover;
 pub mod common;
 use std::time::Duration;
 
@@ -108,7 +107,6 @@ fn isolates_partial_frame() {
                 "AMQP fiber must complete"
             );
                 },
-                recover,
                 complete,
             );
             broker.finish().expect("scripted broker thread");

@@ -199,7 +199,7 @@ impl<'c, T, K: Key> Store<'c, T, K> {
                 .is_some_and(|current| same(current, &value))
         });
         match entry {
-            Some(flat::Entry::Occupied(entry)) => {
+            Ok(flat::Entry::Occupied(entry)) => {
                 // SAFETY: this occupied matcher admitted the exact dense index in
                 // values. The retained field borrows exclude changes to either owner.
                 let current = unsafe {
@@ -211,7 +211,7 @@ impl<'c, T, K: Key> Store<'c, T, K> {
                 .into();
                 *current = value;
             }
-            Some(flat::Entry::Vacant(entry)) => {
+            Ok(flat::Entry::Vacant(entry)) => {
                 if matches!(&plan.entry, Upsert::Existing(_))
                     && self.values.len() + self.held >= self.values.capacity()
                 {
@@ -222,9 +222,9 @@ impl<'c, T, K: Key> Store<'c, T, K> {
                 // SAFETY: the retained hold, or the Existing admission above,
                 // proves len < capacity. This store preserves the exact
                 // configured capacity established at construction.
-                (unsafe { alloc::raw::VecExt::vacancy(&mut self.values) })(value);
+                unsafe { alloc::raw::Vacant::new(&mut self.values) }.insert(value);
             }
-            None => return Err((value, plan, wire::Capacity::TopologyMetadata)),
+            Err(_) => return Err((value, plan, wire::Capacity::TopologyMetadata)),
         }
         if let Upsert::Vacant(hold) = plan.entry {
             self.release(hold);

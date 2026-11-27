@@ -1,7 +1,7 @@
 use dope::core::driver::route::KeyTag;
-use dope::manifold::client::{self, close};
+use dope::manifold::client::close;
+use dope::manifold::network::connection::egress;
 use dope::manifold::service::bindings::endpoint::State;
-use dope::net::link::egress;
 use o3::base::cell::{local, region};
 use o3::buffer;
 use o3::buffer::hold::scope;
@@ -31,7 +31,7 @@ pub(crate) trait Ops<'o, 'r, 'c, 'b, 'd, const ID: u8> {
         payload: scope::Deferred<'input, 'd, R>,
         closing: bool,
         attempt: Attempt<'d, ID>,
-        parts: &mut service::Turn<'_, '_, 'd, ID>,
+        parts: &mut service::Turn<'_, 'd, ID>,
     ) -> Result<ops::Input<'d, ID>, failure::Error>;
 
     fn admit_chan(
@@ -48,7 +48,7 @@ pub(crate) trait Ops<'o, 'r, 'c, 'b, 'd, const ID: u8> {
         epoch: epoch::Id<'d, ID>,
         state: &mut Transport,
         close: &mut impl FnMut(close::Directive),
-        out: &mut egress::Queue<'_, '_, 'd, { client::IOV_CAP }, pool::Cursor>,
+        out: &mut egress::Queue<'_, 'd, pool::Cursor>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), failure::Error>;
 
@@ -57,7 +57,7 @@ pub(crate) trait Ops<'o, 'r, 'c, 'b, 'd, const ID: u8> {
         gate: gates::Channel<'d, ID>,
         server: channel::Event<'_, 'd>,
         attempt: Attempt<'d, ID>,
-        parts: &mut service::Turn<'_, '_, 'd, ID>,
+        parts: &mut service::Turn<'_, 'd, ID>,
     ) -> Result<ops::Input<'d, ID>, failure::Error>;
 }
 
@@ -70,7 +70,7 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> Ops<'o, 'r, 'c, 'b, 'd, I
         payload: scope::Deferred<'input, 'd, R>,
         closing: bool,
         attempt: Attempt<'d, ID>,
-        parts: &mut service::Turn<'_, '_, 'd, ID>,
+        parts: &mut service::Turn<'_, 'd, ID>,
     ) -> Result<ops::Input<'d, ID>, failure::Error> {
         let budget = self.port().budget();
         let (bytes, args) = payload
@@ -195,7 +195,7 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> Ops<'o, 'r, 'c, 'b, 'd, I
         epoch: epoch::Id<'d, ID>,
         state: &mut Transport,
         close: &mut impl FnMut(close::Directive),
-        out: &mut egress::Queue<'_, '_, 'd, { client::IOV_CAP }, pool::Cursor>,
+        out: &mut egress::Queue<'_, 'd, pool::Cursor>,
         region: &mut region::Token<region::Identity<'d>>,
     ) -> Result<(), failure::Error> {
         use method::conn::{CloseOk, SecureOk};
@@ -268,7 +268,7 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> Ops<'o, 'r, 'c, 'b, 'd, I
         gate: gates::Channel<'d, ID>,
         server: channel::Event<'_, 'd>,
         attempt: Attempt<'d, ID>,
-        parts: &mut service::Turn<'_, '_, 'd, ID>,
+        parts: &mut service::Turn<'_, 'd, ID>,
     ) -> Result<ops::Input<'d, ID>, failure::Error> {
         let (lease, published) = gate.into_parts();
         let epoch = parts.conn_id;
