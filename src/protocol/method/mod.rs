@@ -4,11 +4,16 @@ pub mod channel;
 pub mod confirm;
 pub mod conn;
 pub mod exchange;
+pub mod pulls;
 pub mod queue;
 pub mod tx;
 
-use std::mem;
+use std::{mem, task};
 
+use dope::core::driver::schedule::ready::wake;
+use o3::base::cell::region;
+
+use crate::adapter::{channel::receipt, conn::Scope, consumer, method::Call};
 use crate::failure;
 use crate::failure::wire::Fault;
 use crate::protocol::wire::{self, frame, outputs, schema};
@@ -52,7 +57,9 @@ pub trait Spec {
 }
 
 pub trait Encode: Spec {
-    fn write<S: Write + AsMut<[u8]> + ?Sized>(&self, out: &mut S, id: u16);
+    fn write<S: Write + AsMut<[u8]> + ?Sized>(&self, out: &mut S, id: u16) {
+        frame::Encoder::method(out, Self::ID).finish(frame::Type::METHOD, id);
+    }
 }
 
 pub(crate) trait Args: Spec {
@@ -61,10 +68,9 @@ pub(crate) trait Args: Spec {
 
 impl<M: Args> Encode for M {
     fn write<S: Write + AsMut<[u8]> + ?Sized>(&self, out: &mut S, id: u16) {
-        frame::Encoder::new(out).method_with(id, Self::ID.bytes(), |out| {
-            let mut plain = outputs::Plain::new(out);
-            self.write_args(&mut plain);
-        });
+        let frame = frame::Encoder::method(out, Self::ID);
+        self.write_args(&mut outputs::Plain::new(frame.out));
+        frame.finish(frame::Type::METHOD, id);
     }
 }
 
@@ -85,12 +91,11 @@ impl<M: Args> Record<schema::Empty> for M {
 #[doc(hidden)]
 pub trait Reply: Spec {
     const KIND: Kind;
-    type Output<'b, 'd, Consumer>;
-    type Value<'b, 'd, Consumer>;
+    type Output<'c, 'b: 'c, 'd: 'b, Consumer>;
 
-    fn project<'b, 'd, Consumer>(
-        reply: protocol::Response<'b, 'd, Consumer>,
-    ) -> Result<Self::Output<'b, 'd, Consumer>, failure::Error>;
+    fn project<'c, 'b: 'c, 'd: 'b, Consumer>(
+        reply: protocol::Response<'c, 'b, 'd, Consumer>,
+    ) -> Result<Self::Output<'c, 'b, 'd, Consumer>, failure::Error>;
 }
 
 pub(crate) trait Unit: Spec + Sized {
@@ -103,11 +108,10 @@ pub(crate) trait Unit: Spec + Sized {
 
 impl<R: Unit> Reply for R {
     const KIND: Kind = R::KIND;
-    type Output<'b, 'd, Consumer> = ();
-    type Value<'b, 'd, Consumer> = Self;
+    type Output<'c, 'b: 'c, 'd: 'b, Consumer> = ();
 
-    fn project<'b, 'd, Consumer>(
-        reply: protocol::Response<'b, 'd, Consumer>,
+    fn project<'c, 'b: 'c, 'd: 'b, Consumer>(
+        reply: protocol::Response<'c, 'b, 'd, Consumer>,
     ) -> Result<(), failure::Error> {
         let actual = reply.kind();
         match reply {
@@ -125,18 +129,18 @@ pub trait Request: Encode {
 }
 
 #[doc(hidden)]
-pub trait Finish<Input>: Sized {
-    fn finish(input: Input) -> Result<Self, failure::Error>;
+pub trait Finish<Input, R>: Sized {
+    fn finish(input: Input, receipt: R) -> Result<Self, failure::Error>;
 }
 
-impl<T> Finish<T> for T {
-    fn finish(input: T) -> Result<Self, failure::Error> {
+impl<T, R> Finish<T, R> for T {
+    fn finish(input: T, _: R) -> Result<Self, failure::Error> {
         Ok(input)
     }
 }
 
-impl<'b, 'd, C> Finish<protocol::Registration<'b, 'd, C>> for () {
-    fn finish(input: protocol::Registration<'b, 'd, C>) -> Result<Self, failure::Error> {
+impl<'b, 'd, C, R> Finish<protocol::Registration<'b, 'd, C>, R> for () {
+    fn finish(input: protocol::Registration<'b, 'd, C>, _: R) -> Result<Self, failure::Error> {
         use failure::wire::Consumer;
 
         match input {
@@ -151,15 +155,25 @@ impl<'b, 'd, C> Finish<protocol::Registration<'b, 'd, C>> for () {
     }
 }
 
-pub trait Op<'d>: Request + requests::Source<'d> {
-    type Output<'b, Consumer>: Finish<<Self::Response as Reply>::Output<'b, 'd, Consumer>>;
-
+pub trait Op<'d, const ID: u8>: Request + requests::Source<'d> {
     #[doc(hidden)]
-    fn finish<'b, Consumer>(
-        input: <Self::Response as Reply>::Output<'b, 'd, Consumer>,
-    ) -> Result<<Self as Op<'d>>::Output<'b, Consumer>, failure::Error> {
-        Finish::finish(input)
+    fn finish<'o, 'r: 'o, 'c: 'r, 'b: 'c>(
+        input: <Self::Response as Reply>::Output<'c, 'b, 'd, consumer::Key<'o, 'd, ID>>,
+        receipt: receipt::Receipt<'o, 'r, 'c, 'b, 'd, ID>,
+    ) -> Result<Self::Output<'o, 'r, 'c, 'b, ID>, failure::Error>
+    where
+        'd: 'b,
+    {
+        Finish::finish(input, receipt)
     }
+
+    fn poll<'o, 'r: 'o, 'c: 'r, 'b: 'c, A: Scope<'d, ID>>(
+        call: &mut Call<'o, 'r, 'c, 'b, 'd, ID, Self, A>,
+        access: &mut region::Token<region::Identity<'d>>,
+        wake: wake::Address<'d>,
+    ) -> task::Poll<Result<Self::Output<'o, 'r, 'c, 'b, ID>, failure::Runtime<'c, 'b, 'd, ID>>>
+    where
+        'd: 'b;
 }
 
 #[doc(hidden)]
@@ -198,7 +212,16 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub(crate) fn identify(id: Id) -> Result<Self, failure::Error> {
+    pub(crate) fn is_reply(self, expected: Self) -> bool {
+        self == expected || matches!((self, expected), (Self::GetEmpty, Self::Get))
+    }
+
+    pub(crate) fn identify(id: Id, channel: u16) -> Result<Self, failure::Error> {
+        if id.is_conn() {
+            return Err(failure::Error::Protocol(Fault::ConnectionChannel {
+                channel,
+            }));
+        }
         let method = id.method();
         let kind = match id.class() {
             value if value == class::CHANNEL.get() => match method {

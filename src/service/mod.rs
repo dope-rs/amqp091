@@ -1,20 +1,19 @@
-use std::{mem, num};
+use std::{cell::Cell, mem, num};
 
-use dope::core::driver::route::KeyTag;
-use dope::core::driver::settings::{claim, errors};
-use dope::core::driver::{settings, storage};
-use dope::manifold::client::session::turns;
+use dope::core::driver::route::{Identity, KeyTag};
+use dope::core::driver::settings::{self, claim, errors};
+use dope::manifold::client::session::ingress;
 use o3::alloc;
 use o3::base::time::Positive;
-use o3::buffer::pool;
-use o3::depot::capacity;
-use o3::depot::queue::resident;
+use o3::buffer::{pool::Cursor, resident, storage};
+use o3::depot::arena::pool;
+use o3::depot::{Bounds, capacity, queue::resident::Error};
 
 use crate::config;
-use crate::state::{channels, conn};
+use crate::state::channels;
 
 pub mod app;
-pub(crate) mod cancel;
+pub mod cancel;
 pub(crate) mod content;
 mod logic;
 mod method;
@@ -24,7 +23,12 @@ mod runtime;
 
 pub use logic::Logic;
 pub use port::Port;
-pub(crate) use port::{Admission, Admit, Coord, Domain, EpochAccess, Waiters};
+pub(crate) use port::{Coord, Domain, EpochAccess, Waiters};
+
+type Path<const ID: u8> = <KeyTag<ID> as Identity>::Path;
+type Frame = storage::Tagged<Cursor, Option<pool::raw::Peer<Cell<bool>>>>;
+type Budget<'d, const ID: u8> = resident::Budget<'d, Path<ID>>;
+type Ingress<'d, const ID: u8> = ingress::Plan<ingress::In<'d, Path<ID>>>;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Build {
@@ -32,23 +36,23 @@ pub enum Build {
     Compact(alloc::Exhausted),
     Control(alloc::Exhausted),
     Regular(alloc::Exhausted),
-    Resident(storage::Exhausted),
+    Resident(resident::Reuse),
     WaitEntries(alloc::Error),
     WakeCapacity(capacity::Error),
     WakeExhausted(alloc::Exhausted),
     WakeOverflow(alloc::Overflow),
-    WakeLane(resident::Bounds<num::NonZero<u32>>),
+    WakeLane(Bounds<usize, num::NonZero<u32>>),
     WakeIndex(num::TryFromIntError),
 }
 
-const _: () = assert!(mem::size_of::<Build>() == 5 * mem::size_of::<usize>());
+const _: () = assert!(mem::size_of::<Build>() == 4 * mem::size_of::<usize>());
 
-impl From<resident::Error> for Build {
-    fn from(error: resident::Error) -> Self {
+impl From<Error> for Build {
+    fn from(error: Error) -> Self {
         match error {
-            resident::Error::Capacity(error) => Self::WakeCapacity(error),
-            resident::Error::Exhausted(error) => Self::WakeExhausted(error),
-            resident::Error::Overflow(error) => Self::WakeOverflow(error),
+            Error::Capacity(error) => Self::WakeCapacity(error),
+            Error::Exhausted(error) => Self::WakeExhausted(error),
+            Error::Overflow(error) => Self::WakeOverflow(error),
         }
     }
 }
@@ -70,11 +74,17 @@ pub struct Spec<const ID: u8 = 0> {
     max_age: Option<Positive>,
 }
 
+#[derive(Default)]
+pub struct Domains {
+    content: resident::Domain,
+    topology: resident::Domain,
+}
+
 impl<const ID: u8> settings::Resource for Spec<ID> {
+    type Domains = Domains;
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
-        needs.include(
-            claim::Claim::new(settings::Routes::EMPTY).domains(settings::Domain::fixed::<2>()),
-        )
+        Ok(needs)
     }
 }
 
@@ -101,5 +111,3 @@ impl<const ID: u8> Spec<ID> {
         self
     }
 }
-
-type Turn<'a, 'd, const ID: u8> = turns::Parts<'a, 'd, conn::Transport, pool::Cursor, KeyTag<ID>>;

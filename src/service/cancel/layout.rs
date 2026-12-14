@@ -1,4 +1,4 @@
-use o3::depot::queue::round;
+use o3::depot::{Bounds, queue::round};
 
 use crate::failure::{self, wire};
 use crate::state::channel::cancel::lanes;
@@ -54,10 +54,10 @@ impl Layout {
             lanes::Kind::Control => (self.confirm_end + 2, self.confirm_end + 3),
         };
         if slot >= end - base {
-            return Err(round::Bounds::Slot {
+            return Err(round::Bounds::Slot(Bounds {
                 index: slot as usize,
                 capacity: (end - base) as usize,
-            });
+            }));
         }
         Ok(base + slot)
     }

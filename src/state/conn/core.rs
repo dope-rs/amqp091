@@ -1,13 +1,13 @@
 use std::mem;
 
 use dope::core::driver::schedule::clock;
-use dope::manifold::client::open as opening;
+use dope::manifold::client::conn::open::Exhaustion;
 use o3::mem::rc;
 
+use crate::RouteId;
 use crate::failure::{recovery, terminal, wire};
 use crate::protocol::wire::text::resident;
 use crate::state::conn::{Change, Start, status};
-use crate::state::epoch;
 use crate::{failure, protocol};
 
 pub(crate) struct Core<'c, 'b, 'd, const ID: u8> {
@@ -18,7 +18,7 @@ pub(crate) struct Core<'c, 'b, 'd, const ID: u8> {
 }
 
 pub(crate) struct Lifecycle<'c, 'b, 'd, const ID: u8> {
-    status: status::Status<'c, 'b, 'd, ID>,
+    pub(in crate::state) status: status::Status<'c, 'b, 'd, ID>,
     pub(crate) previous: Option<failure::Exit<'c, 'b, 'd, ID>>,
     generation: u64,
     transport_deadline: Option<clock::Deadline<'d>>,
@@ -36,7 +36,7 @@ impl<'c, 'b, 'd, const ID: u8> Core<'c, 'b, 'd, ID> {
 
     pub(crate) fn begin(
         &mut self,
-        target: epoch::Id<'d, ID>,
+        target: RouteId<'d, ID>,
         hold: terminal::Reservation<'c, 'b, 'd>,
     ) -> Start<'c, 'b, 'd, ID> {
         let start = match mem::replace(
@@ -61,13 +61,13 @@ impl<'c, 'b, 'd, const ID: u8> Core<'c, 'b, 'd, ID> {
         start
     }
 
-    pub(crate) fn mark_open(&mut self, target: epoch::Id<'d, ID>) -> Result<(), failure::Error> {
+    pub(crate) fn mark_open(&mut self, target: RouteId<'d, ID>) -> Result<(), failure::Error> {
         self.lifecycle.mark_open(target)?;
         self.unblock();
         Ok(())
     }
 
-    pub(crate) fn start_close(&mut self, target: epoch::Id<'d, ID>) -> Result<(), failure::Error> {
+    pub(crate) fn start_close(&mut self, target: RouteId<'d, ID>) -> Result<(), failure::Error> {
         let hold = match mem::replace(
             &mut self.lifecycle.status,
             status::Status::AwaitingTransport,
@@ -88,48 +88,9 @@ impl<'c, 'b, 'd, const ID: u8> Core<'c, 'b, 'd, ID> {
         Ok(())
     }
 
-    pub(crate) fn try_fail(
-        &mut self,
-        target: epoch::Id<'d, ID>,
-        failure: failure::Error<resident::Short<'b, 'd>>,
-    ) -> Result<&terminal::Lease<'c, 'b, 'd>, failure::Error<resident::Short<'b, 'd>>> {
-        let hold = match mem::replace(
-            &mut self.lifecycle.status,
-            status::Status::AwaitingTransport,
-        ) {
-            status::Status::Open(current, hold)
-            | status::Status::Ready(current, hold)
-            | status::Status::Handshaking(current, hold)
-                if current == target =>
-            {
-                hold
-            }
-            status => {
-                self.lifecycle.status = status;
-                return Err(failure);
-            }
-        };
-        let cause = hold.commit(self.lifecycle.generation, failure);
-        self.lifecycle.status = status::Status::Closing(target, cause, status::CloseKind::Failure);
-        let status::Status::Closing(_, cause, _) = &self.lifecycle.status else {
-            unreachable!("closing");
-        };
-        self.blocked = None;
-        Ok(cause)
-    }
-
-    pub(crate) fn finish_close(
-        &mut self,
-        target: epoch::Id<'d, ID>,
-    ) -> Result<&terminal::Lease<'c, 'b, 'd>, failure::Error> {
-        let cause = self.lifecycle.finish_close(target)?;
-        self.blocked = None;
-        Ok(cause)
-    }
-
     pub(crate) fn retire(
         &mut self,
-        target: epoch::Id<'d, ID>,
+        target: RouteId<'d, ID>,
         reason: failure::Reason,
     ) -> status::Retirement {
         let current = self.lifecycle.status.source() == Some(target);
@@ -138,106 +99,6 @@ impl<'c, 'b, 'd, const ID: u8> Core<'c, 'b, 'd, ID> {
             self.unblock();
         }
         retire
-    }
-
-    pub(crate) fn disconnect(
-        &mut self,
-        target: epoch::Id<'d, ID>,
-        reason: failure::Reason,
-        finish: impl FnOnce(&terminal::Lease<'c, 'b, 'd>),
-    ) -> Change {
-        if self.lifecycle.status.source() != Some(target) {
-            return Change::Ignored;
-        }
-        self.lifecycle.retire(target, reason);
-        let Some(cause) = self.lifecycle.status.terminal(target) else {
-            return Change::Ignored;
-        };
-        finish(cause);
-        self.unblock();
-        Change::Applied
-    }
-
-    pub(crate) fn fail<P: recovery::Policy, R>(
-        &mut self,
-        source: epoch::Id<'d, ID>,
-        failure: recovery::Fault<'b, 'd, P>,
-        reserve: impl FnOnce() -> Option<terminal::Reservation<'c, 'b, 'd>>,
-        finish: impl FnOnce(&terminal::Lease<'c, 'b, 'd>, status::Retirement) -> R,
-    ) -> Option<R> {
-        let output = {
-            let reserve = reserve;
-            let finish = finish;
-            if !self
-                .lifecycle
-                .status
-                .can_accept(source, status::Input::Failure)
-            {
-                return None;
-            }
-            let (class, error) = P::classify(failure);
-            let status = mem::replace(
-                &mut self.lifecycle.status,
-                status::Status::AwaitingTransport,
-            );
-            let (output, next) = match status {
-                status::Status::Handshaking(_, hold)
-                | status::Status::Open(_, hold)
-                | status::Status::Ready(_, hold) => {
-                    let cause = hold.commit(self.lifecycle.generation, error);
-                    match class {
-                        recovery::Class::Recoverable => (
-                            finish(&cause, status::Retirement::Reconnect),
-                            status::Status::Reconnecting(source, terminal::State::Active(cause)),
-                        ),
-                        recovery::Class::Fatal => (
-                            finish(&cause, status::Retirement::Permanent),
-                            status::Status::Failed(source, terminal::State::Active(cause)),
-                        ),
-                    }
-                }
-                status::Status::Reconnecting(current, cause) => match class {
-                    recovery::Class::Recoverable => (
-                        finish(&cause, status::Retirement::Reconnect),
-                        status::Status::Reconnecting(current, cause),
-                    ),
-                    recovery::Class::Fatal => {
-                        let cause = match reserve() {
-                            Some(hold) => {
-                                if let terminal::State::Retired(exit) = cause {
-                                    self.lifecycle.previous = Some(exit);
-                                }
-                                terminal::State::Active(
-                                    hold.commit(self.lifecycle.generation, error),
-                                )
-                            }
-                            None => cause,
-                        };
-                        (
-                            finish(&cause, status::Retirement::Permanent),
-                            status::Status::Failed(current, cause),
-                        )
-                    }
-                },
-                status::Status::Closing(current, cause, kind) => (
-                    finish(&cause, status::Retirement::Permanent),
-                    status::Status::Closed(
-                        current,
-                        terminal::State::Active(cause),
-                        kind,
-                        status::CloseOutcome::HandshakeInterrupted,
-                    ),
-                ),
-                status => {
-                    self.lifecycle.status = status;
-                    return None;
-                }
-            };
-            self.lifecycle.status = next;
-            output
-        };
-        self.unblock();
-        Some(output)
     }
 }
 
@@ -259,7 +120,7 @@ impl<'c, 'b, 'd, const ID: u8> Lifecycle<'c, 'b, 'd, ID> {
         &self.status
     }
 
-    pub(crate) fn reject_cause(&mut self, cause: Option<opening::Exhaustion>) -> Change {
+    pub(crate) fn reject_cause(&mut self, cause: Option<Exhaustion>) -> Change {
         if !matches!(
             self.status,
             status::Status::AwaitingTransport | status::Status::Reconnecting(_, _)
@@ -288,9 +149,20 @@ impl<'c, 'b, 'd, const ID: u8> Lifecycle<'c, 'b, 'd, ID> {
     }
 }
 
-impl<'c, 'b, 'd, const ID: u8> Core<'c, 'b, 'd, ID> {
+impl<'d, const ID: u8> Core<'_, '_, 'd, ID> {
     pub(crate) fn negotiated(&self) -> protocol::Negotiated {
         self.negotiated
+    }
+
+    pub(crate) fn try_channel(&self, channel: u16) -> Result<(), failure::Error> {
+        let max = self.negotiated.channel_max;
+        if max != 0 && channel > max {
+            return Err(failure::Error::Protocol(wire::Fault::ChannelMax {
+                channel,
+                max,
+            }));
+        }
+        Ok(())
     }
 
     pub(crate) fn try_frame<Text>(&self, size: usize) -> Result<(), failure::Error<Text>> {
@@ -328,8 +200,8 @@ impl<'c, 'b, 'd, const ID: u8> Core<'c, 'b, 'd, ID> {
     }
 }
 
-impl<'c, 'b, 'd, const ID: u8> Lifecycle<'c, 'b, 'd, ID> {
-    fn mark_open(&mut self, token: epoch::Id<'d, ID>) -> Result<(), failure::Error> {
+impl<'d, const ID: u8> Lifecycle<'_, '_, 'd, ID> {
+    fn mark_open(&mut self, token: RouteId<'d, ID>) -> Result<(), failure::Error> {
         let status = mem::replace(&mut self.status, status::Status::AwaitingTransport);
         let (current, hold) = match status {
             status::Status::Handshaking(current, hold) if current == token => (current, hold),
@@ -347,7 +219,7 @@ impl<'c, 'b, 'd, const ID: u8> Lifecycle<'c, 'b, 'd, ID> {
         Ok(())
     }
 
-    pub(crate) fn mark_ready(&mut self, token: epoch::Id<'d, ID>) -> Result<(), failure::Error> {
+    pub(crate) fn mark_ready(&mut self, token: RouteId<'d, ID>) -> Result<(), failure::Error> {
         let hold = match mem::replace(&mut self.status, status::Status::AwaitingTransport) {
             status::Status::Open(current, hold) if current == token => hold,
             status => {
@@ -359,31 +231,11 @@ impl<'c, 'b, 'd, const ID: u8> Lifecycle<'c, 'b, 'd, ID> {
         Ok(())
     }
 
-    fn finish_close(
+    pub(in crate::state) fn retire(
         &mut self,
-        target: epoch::Id<'d, ID>,
-    ) -> Result<&terminal::Lease<'c, 'b, 'd>, failure::Error> {
-        let (cause, kind) = match mem::replace(&mut self.status, status::Status::AwaitingTransport)
-        {
-            status::Status::Closing(current, cause, kind) if current == target => (cause, kind),
-            status => {
-                self.status = status;
-                return Err(failure::Error::Protocol(wire::Fault::CloseClosed));
-            }
-        };
-        self.status = status::Status::Closed(
-            target,
-            terminal::State::Active(cause),
-            kind,
-            status::CloseOutcome::Graceful,
-        );
-        let status::Status::Closed(_, terminal::State::Active(cause), _, _) = &self.status else {
-            unreachable!("closed");
-        };
-        Ok(cause)
-    }
-
-    fn retire(&mut self, target: epoch::Id<'d, ID>, reason: failure::Reason) -> status::Retirement {
+        target: RouteId<'d, ID>,
+        reason: failure::Reason,
+    ) -> status::Retirement {
         let status = mem::replace(&mut self.status, status::Status::AwaitingTransport);
         match status {
             status::Status::Handshaking(current, hold)
@@ -391,7 +243,7 @@ impl<'c, 'b, 'd, const ID: u8> Lifecycle<'c, 'b, 'd, ID> {
             | status::Status::Ready(current, hold)
                 if current == target =>
             {
-                let class = recovery::Session::classify_reason(&reason);
+                let class = recovery::Session::reason(&reason);
                 let cause = hold.commit(self.generation, failure::Error::Disconnected(reason));
                 let cause = terminal::State::Active(cause).retire(reason);
                 self.previous = None;

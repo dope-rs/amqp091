@@ -16,6 +16,7 @@ pub enum Error {
     FrameType(u8),
     FrameEnd(u8),
     MethodLength(usize),
+    RecoveredChannel(u16),
     PayloadRemaining(u32),
     Parts(usize),
     Length(num::TryFromIntError),

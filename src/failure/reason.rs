@@ -1,7 +1,7 @@
 use dope::manifold::app::receive;
 use dope::manifold::client::{close, deadline};
-use dope::manifold::network::connection::egress::reserve::exact;
-use dope::manifold::network::connection::event;
+use dope::manifold::network::conn::egress::reserve::exact;
+use dope::manifold::network::conn::event;
 
 /// Transport-level reason associated with a retired AMQP connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

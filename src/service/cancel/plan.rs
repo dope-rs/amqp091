@@ -1,10 +1,7 @@
 use std::num;
 
-use o3::alloc;
-
 use crate::failure::{self, wire};
 use crate::service::cancel::layout::Layout;
-use crate::state::channel::cancel::lanes;
 use crate::state::limits;
 
 #[derive(Clone, Copy)]
@@ -30,15 +27,8 @@ impl Plan {
         Ok(Self { channels, layout })
     }
 
-    pub(super) const fn entries(self) -> u32 {
-        self.channels.get() * self.layout.slots()
-    }
-
-    pub(super) fn queues(self) -> Result<num::NonZero<usize>, alloc::Error> {
-        (self.channels.get() as usize)
-            .checked_mul(lanes::Kind::COUNT)
-            .and_then(num::NonZero::<usize>::new)
-            .ok_or(alloc::Error::Overflow)
+    pub(super) const fn channels(self) -> usize {
+        self.channels.get() as usize
     }
 
     pub(super) const fn layout(self) -> Layout {

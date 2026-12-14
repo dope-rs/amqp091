@@ -4,7 +4,7 @@ use o3::mem::rc;
 
 use crate::failure::{self, terminal};
 
-pub(crate) enum Outcome<'c, 'b, 'd> {
+pub enum Outcome<'c, 'b, 'd> {
     Retain(rc::Error),
     Terminal(terminal::Lease<'c, 'b, 'd>),
 }

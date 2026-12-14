@@ -104,16 +104,8 @@ impl method::Request for Declare<'_> {
     type Response = DeclareOk;
 }
 
-impl<'d> method::Op<'d> for Declare<'_> {
-    type Output<'b, Consumer> = ();
-}
-
 impl method::Request for Inspect<'_> {
     type Response = DeclareOk;
-}
-
-impl<'d> method::Op<'d> for Inspect<'_> {
-    type Output<'b, Consumer> = ();
 }
 
 pub struct DeclareOk;
@@ -157,10 +149,6 @@ impl method::Record<resource::Layout> for Delete<'_> {
 
 impl method::Request for Delete<'_> {
     type Response = DeleteOk;
-}
-
-impl<'d> method::Op<'d> for Delete<'_> {
-    type Output<'b, Consumer> = ();
 }
 
 pub struct DeleteOk;
@@ -232,10 +220,6 @@ impl method::Request for Bind<'_> {
     type Response = BindOk;
 }
 
-impl<'d> method::Op<'d> for Bind<'_> {
-    type Output<'b, Consumer> = ();
-}
-
 pub struct BindOk;
 
 impl method::Spec for BindOk {
@@ -288,10 +272,6 @@ impl method::Request for Unbind<'_> {
     type Response = UnbindOk;
 }
 
-impl<'d> method::Op<'d> for Unbind<'_> {
-    type Output<'b, Consumer> = ();
-}
-
 pub struct UnbindOk;
 
 impl method::Spec for UnbindOk {
@@ -304,10 +284,20 @@ impl method::Unit for UnbindOk {
 
 impl<'d> requests::Source<'d> for Inspect<'_> {
     type Policy<const ID: u8> = requests::Plain;
+
+    type Output<'o, 'r: 'o, 'c: 'r, 'b: 'c, const ID: u8>
+        = ()
+    where
+        'd: 'b;
 }
 
 impl<'d> requests::Source<'d> for Declare<'_> {
     type Policy<const ID: u8> = requests::Tracked;
+
+    type Output<'o, 'r: 'o, 'c: 'r, 'b: 'c, const ID: u8>
+        = ()
+    where
+        'd: 'b;
 }
 
 impl<'d, const ID: u8> requests::Capture<'d, ID> for Declare<'_> {
@@ -319,13 +309,12 @@ impl<'d, const ID: u8> requests::Capture<'d, ID> for Declare<'_> {
         budget: &resident::Budget<'d>,
         topo: &mut topology::State<'_, 'c, 'b, 'd, ID>,
     ) -> Result<work::Admit<'c, 'b, 'd, ID>, failure::Error> {
-        let name = view.field(exchange::Declare::NAME);
-        let needs = need::Need::exchange(name);
+        let needs = need::Need::exchange(self.exchange.into());
         let (id, plan) = topo.preflight(&needs)?;
         let (spec, choice) = topo.bind(plan, {
             use crate::protocol::topology::records::exchange;
 
-            exchange::Declare::capture(budget, view)
+            exchange::Declare::capture(budget, view, [self.exchange.into(), self.kind])
         })?;
         Ok(work::Admit::Topology {
             identity: id,
@@ -336,6 +325,11 @@ impl<'d, const ID: u8> requests::Capture<'d, ID> for Declare<'_> {
 
 impl<'d> requests::Source<'d> for Delete<'_> {
     type Policy<const ID: u8> = requests::Tracked;
+
+    type Output<'o, 'r: 'o, 'c: 'r, 'b: 'c, const ID: u8>
+        = ()
+    where
+        'd: 'b;
 }
 
 impl<'d, const ID: u8> requests::Capture<'d, ID> for Delete<'_> {
@@ -343,17 +337,16 @@ impl<'d, const ID: u8> requests::Capture<'d, ID> for Delete<'_> {
 
     fn capture<'c, 'b>(
         &self,
-        view: wire::Encoded<'_, Self::Schema>,
+        _: wire::Encoded<'_, Self::Schema>,
         budget: &resident::Budget<'d>,
         topo: &mut topology::State<'_, 'c, 'b, 'd, ID>,
     ) -> Result<work::Admit<'c, 'b, 'd, ID>, failure::Error> {
-        let name = view.name();
         let needs = need::Need::none();
         let id = topo.resolve(&needs).0;
         let spec = {
             use crate::protocol::topology::records::exchange;
 
-            exchange::Delete::capture(budget, name)?
+            exchange::Delete::capture(budget, self.exchange)?
         };
         Ok(work::Admit::Topology {
             identity: id,
@@ -364,6 +357,11 @@ impl<'d, const ID: u8> requests::Capture<'d, ID> for Delete<'_> {
 
 impl<'d> requests::Source<'d> for Bind<'_> {
     type Policy<const ID: u8> = requests::Tracked;
+
+    type Output<'o, 'r: 'o, 'c: 'r, 'b: 'c, const ID: u8>
+        = ()
+    where
+        'd: 'b;
 }
 
 impl<'d, const ID: u8> requests::Capture<'d, ID> for Bind<'_> {
@@ -375,16 +373,19 @@ impl<'d, const ID: u8> requests::Capture<'d, ID> for Bind<'_> {
         budget: &resident::Budget<'d>,
         topo: &mut topology::State<'_, 'c, 'b, 'd, ID>,
     ) -> Result<work::Admit<'c, 'b, 'd, ID>, failure::Error> {
-        let dst = view.field(exchange::Bind::DESTINATION);
-        let source = view.field(exchange::Bind::SOURCE);
-        let route = view.field(exchange::Bind::ROUTING_KEY);
-        let args = view.identity();
+        let args = wire::Identity::of(view.suffix());
+        let fields = [
+            self.destination.into(),
+            self.source.into(),
+            self.routing_key,
+        ];
+        let [dst, source, route] = fields;
         let needs = need::Need::route(dst, source, route, args);
         let (id, plan) = topo.preflight(&needs)?;
         let (spec, choice) = topo.bind(plan, {
             use crate::protocol::topology::records::exchange;
 
-            exchange::Bind::capture(budget, view)
+            exchange::Bind::capture(budget, view, fields)
         })?;
         Ok(work::Admit::Topology {
             identity: id,
@@ -395,6 +396,11 @@ impl<'d, const ID: u8> requests::Capture<'d, ID> for Bind<'_> {
 
 impl<'d> requests::Source<'d> for Unbind<'_> {
     type Policy<const ID: u8> = requests::Tracked;
+
+    type Output<'o, 'r: 'o, 'c: 'r, 'b: 'c, const ID: u8>
+        = ()
+    where
+        'd: 'b;
 }
 
 impl<'d, const ID: u8> requests::Capture<'d, ID> for Unbind<'_> {
@@ -411,7 +417,12 @@ impl<'d, const ID: u8> requests::Capture<'d, ID> for Unbind<'_> {
         let spec = {
             use crate::protocol::topology::records::exchange;
 
-            exchange::Bind::capture(budget, view)?
+            let fields = [
+                self.destination.into(),
+                self.source.into(),
+                self.routing_key,
+            ];
+            exchange::Bind::capture(budget, view, fields)?
         };
         Ok(work::Admit::Topology {
             identity: id,

@@ -1,5 +1,4 @@
-use o3::buffer;
-use o3::buffer::hold::scope;
+use o3::buffer::resident::Budget;
 
 use crate::failure;
 use crate::protocol::method::conn::{self, Kind};
@@ -14,17 +13,15 @@ pub(crate) enum Event<'input, 'd> {
     CloseOk(conn::CloseOk),
     Blocked(conn::Blocked<'d>),
     Unblocked(conn::Unblocked),
+    UpdateOk(conn::UpdateOk),
 }
 
 impl<'input, 'd> Event<'input, 'd> {
-    pub(crate) fn decode<R>(
-        args: &scope::Deferred<'input, 'd, R>,
+    pub(crate) fn decode(
+        args: &'input [u8],
         kind: Kind,
-        budget: &buffer::resident::Budget<'d>,
-    ) -> Result<Self, failure::Error>
-    where
-        R: buffer::Cursor + 'input,
-    {
+        budget: &Budget<'d>,
+    ) -> Result<Self, failure::Error> {
         match kind {
             Kind::Start => fields::Args::new(args)
                 .decode(conn::Start::read)
@@ -46,6 +43,9 @@ impl<'input, 'd> Event<'input, 'd> {
             Kind::Unblocked => fields::Args::new(args)
                 .empty()
                 .map(|()| Self::Unblocked(conn::Unblocked)),
+            Kind::UpdateOk => fields::Args::new(args)
+                .empty()
+                .map(|()| Self::UpdateOk(conn::UpdateOk)),
         }
     }
 }

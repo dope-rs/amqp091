@@ -1,11 +1,15 @@
-use std::{num, ops::ControlFlow, time};
+use std::{mem::MaybeUninit, num, ops::ControlFlow, time};
 
 use dope::core::driver::schedule::{self, app, clock};
-use o3::base::cell::{local, region};
+use dope::manifold::client::port::{Slot, error::Write};
+use dope::net::link::egress::Rejection;
+use o3::base::cell::region;
+use o3::mem::slot;
 
+use crate::RouteId;
+use crate::failure::{self, wire};
 use crate::protocol::wire::frame;
-use crate::service::{self, port};
-use crate::state::epoch;
+use crate::service::port;
 
 pub(in crate::service) struct Heartbeat<'d, const ID: u8> {
     deadline: Option<Deadline<'d, ID>>,
@@ -13,7 +17,7 @@ pub(in crate::service) struct Heartbeat<'d, const ID: u8> {
 
 #[derive(Clone, Copy)]
 struct Deadline<'d, const ID: u8> {
-    target: epoch::Id<'d, ID>,
+    target: RouteId<'d, ID>,
     at: clock::Deadline<'d>,
 }
 
@@ -25,12 +29,11 @@ impl<'d, const ID: u8> Heartbeat<'d, ID> {
     fn beat(
         port: &port::Domain<'_, '_, '_, 'd, ID>,
         region: &region::Token<region::Identity<'d>>,
-    ) -> Option<(epoch::Id<'d, ID>, num::NonZero<u16>)> {
-        port.session.read(local::Read::new(region), |shared| {
-            let target = shared.connection.lifecycle.status().epoch()?;
-            let secs = num::NonZero::new(shared.connection.negotiated().heartbeat)?;
-            Some((target, secs))
-        })
+    ) -> Option<(RouteId<'d, ID>, num::NonZero<u16>)> {
+        let shared = region.borrow(&port.session);
+        let target = shared.connection.lifecycle.status().epoch()?;
+        let secs = num::NonZero::new(shared.connection.negotiated().heartbeat)?;
+        Some((target, secs))
     }
 
     pub(in crate::service) fn emit(
@@ -62,15 +65,67 @@ impl<'d, const ID: u8> Heartbeat<'d, ID> {
             return;
         };
         self.deadline = next();
-        if let service::Admit::Error(error) = service::Admission::new(port).admit(
-            local::Access::new(region),
-            target,
-            None,
-            |output| frame::Encoder::new(output).heartbeat(),
-            |_| Ok(()),
-        ) {
-            port.fail(local::Access::new(region), target, error);
-        }
+        let error = 'send: {
+            let Some(mut output) = port.acquire() else {
+                return;
+            };
+            frame::heartbeat(&mut output);
+            let frame = match output.try_finish() {
+                Ok(frame) => frame,
+                Err(error) => {
+                    break 'send failure::Error::Capacity(wire::Capacity::Outbound(error));
+                }
+            };
+            let mut storage = MaybeUninit::uninit();
+            let hold = match Slot::try_new(
+                &port.transport,
+                region,
+                target,
+                crate::service::Frame::new(frame, None),
+                None,
+                slot::Vacant::new(&mut storage),
+            ) {
+                Ok(hold) => hold,
+                Err(rejected) => {
+                    let (frame, cause) = rejected.into_parts();
+                    drop(frame);
+                    match cause {
+                        Write::Unknown
+                        | Write::Inactive
+                        | Write::Rejected(Rejection::Capacity { .. }) => {
+                            port.sync();
+                            return;
+                        }
+                        Write::Rejected(cause) => break 'send failure::Error::Egress(cause),
+                    }
+                }
+            };
+            let mut slot = match hold {
+                Ok(permit) => permit,
+                Err(frame) => {
+                    drop(frame);
+                    port.sync();
+                    return;
+                }
+            };
+            let (frame, token) = slot.get_mut().parts();
+            match token
+                .borrow_mut(&port.session)
+                .connection
+                .try_frame(frame.as_ref().len())
+            {
+                Ok(()) => {
+                    Slot::publish(slot);
+                    return;
+                }
+                Err(error) => {
+                    drop(slot);
+                    break 'send error;
+                }
+            }
+        };
+        port.sync();
+        port.fail(region, target, error);
     }
 
     pub(in crate::service) fn progress(

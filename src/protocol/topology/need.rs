@@ -1,7 +1,7 @@
 use std::mem;
 
 use crate::failure;
-use crate::protocol::topology::records::queue;
+use crate::protocol::topology::records::{exchange, queue};
 use crate::protocol::topology::{State, store};
 use crate::protocol::wire;
 use crate::protocol::wire::text::short;
@@ -13,7 +13,7 @@ pub(crate) struct Need<'a, M> {
 
 pub(crate) struct Plan<'c, 'd, const ID: u8> {
     found: Resolution<'d, ID>,
-    change: store::Binding<'c, store::QueueBinding<'d, ID>>,
+    change: store::Binding<'c, queue::Bind<'d, ID>>,
 }
 
 pub(crate) struct Exchange<'a> {
@@ -109,10 +109,7 @@ impl<'d, const ID: u8> Resolution<'d, ID> {
 }
 
 impl<'c, 'd, const ID: u8> Plan<'c, 'd, ID> {
-    fn new(
-        found: Resolution<'d, ID>,
-        change: store::Binding<'c, store::QueueBinding<'d, ID>>,
-    ) -> Self {
+    fn new(found: Resolution<'d, ID>, change: store::Binding<'c, queue::Bind<'d, ID>>) -> Self {
         Self { found, change }
     }
 
@@ -120,7 +117,7 @@ impl<'c, 'd, const ID: u8> Plan<'c, 'd, ID> {
         self.found
     }
 
-    pub(crate) fn into_change(self) -> store::Binding<'c, store::QueueBinding<'d, ID>> {
+    pub(crate) fn into_change(self) -> store::Binding<'c, queue::Bind<'d, ID>> {
         self.change
     }
 }
@@ -217,27 +214,18 @@ impl<M> Need<'_, M> {
 }
 
 impl<'c, 'b: 'c, 'd: 'c, const ID: u8> Reserve<'c, 'b, 'd, ID> for Exchange<'_> {
-    type Plan = store::Binding<'c, store::Exchange<'d, ID>>;
+    type Plan = store::Binding<'c, exchange::Declare<'d>>;
 
     fn reserve(
         &self,
         state: &mut State<'_, 'c, 'b, 'd, ID>,
         _: Resolution<'d, ID>,
     ) -> Result<Self::Plan, failure::Error> {
-        let table = &mut *state.topology;
-        let hash = wire::Fingerprint::of(self.name.value().as_bytes()).get();
-        let entry = if let Some(key) = table.exchanges.key(hash, self.name) {
-            store::Upsert::Existing(key)
-        } else {
-            store::Upsert::Vacant(
-                table
-                    .exchanges
-                    .store
-                    .reserve()
-                    .map_err(failure::Error::Capacity)?,
-            )
-        };
-        Ok(store::Binding { hash, entry })
+        state
+            .topology
+            .exchanges
+            .reserve(exchange::Named::of(self.name))
+            .map_err(failure::Error::Capacity)
     }
 }
 
@@ -258,31 +246,20 @@ impl Route<'_> {
 }
 
 impl<'c, 'b: 'c, 'd: 'c, const ID: u8> Reserve<'c, 'b, 'd, ID> for Route<'_> {
-    type Plan = store::Binding<'c, store::Link<'d, ID>>;
+    type Plan = store::Binding<'c, exchange::Bind<'d>>;
 
     fn reserve(
         &self,
         state: &mut State<'_, 'c, 'b, 'd, ID>,
         _: Resolution<'d, ID>,
     ) -> Result<Self::Plan, failure::Error> {
-        let table = &mut *state.topology;
-        let hash = Self::hash(self.dest, self.source, self.key, self.args.fingerprint());
-        let entry = if let Some(key) =
-            table
-                .bindings
-                .exchange_at(hash, self.dest, self.source, self.key, self.args.bytes())
-        {
-            store::Upsert::Existing(key)
-        } else {
-            store::Upsert::Vacant(
-                table
-                    .bindings
-                    .exchanges
-                    .reserve()
-                    .map_err(failure::Error::Capacity)?,
-            )
-        };
-        Ok(store::Binding { hash, entry })
+        let seek = exchange::Linked::of(self.dest, self.source, self.key, self.args);
+        state
+            .topology
+            .bindings
+            .exchanges
+            .reserve(seek)
+            .map_err(failure::Error::Capacity)
     }
 }
 
@@ -347,32 +324,14 @@ impl<'c, 'b: 'c, 'd: 'c, const ID: u8> Reserve<'c, 'b, 'd, ID> for Binding<'_> {
         let queue = found.queue();
         let (name, route) = found.binding(self.queue, self.key, &state.local.current);
         let route = queue::routing_key(name.into(), route);
-        let table = &mut *state.topology;
-        let hash = Self::hash(
-            queue,
-            name.into(),
-            self.source,
-            route,
-            self.args.fingerprint(),
-        );
-        let entry = if let Some(key) = table.bindings.queue_key_at(
-            hash,
-            queue,
-            name.into(),
-            self.source,
-            route,
-            self.args.bytes(),
-        ) {
-            store::Upsert::Existing(key)
-        } else {
-            let hold = table
-                .bindings
-                .queues
-                .reserve()
-                .map_err(failure::Error::Capacity)?;
-            store::Upsert::Vacant(hold)
-        };
-        Ok(Plan::new(found, store::Binding { hash, entry }))
+        let seek = queue::Bound::of(queue, name.into(), self.source, route, self.args);
+        let change = state
+            .topology
+            .bindings
+            .queues
+            .reserve(seek)
+            .map_err(failure::Error::Capacity)?;
+        Ok(Plan::new(found, change))
     }
 }
 

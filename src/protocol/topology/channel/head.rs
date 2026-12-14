@@ -1,8 +1,9 @@
+use crate::protocol::Mode;
 use crate::protocol::topology::records;
 
 pub(in crate::protocol::topology) struct Head {
     pub(in crate::protocol::topology) tracked: bool,
-    pub(in crate::protocol::topology) confirms: bool,
+    pub(in crate::protocol::topology) mode: Option<Mode>,
     pub(in crate::protocol::topology) qos: Option<records::Qos>,
 }
 
@@ -10,7 +11,7 @@ impl Head {
     pub(super) const fn new() -> Self {
         Self {
             tracked: false,
-            confirms: false,
+            mode: None,
             qos: None,
         }
     }
@@ -24,8 +25,6 @@ impl Head {
     }
 
     pub(super) fn clear(&mut self) {
-        self.tracked = false;
-        self.confirms = false;
-        self.qos = None;
+        *self = Self::new();
     }
 }

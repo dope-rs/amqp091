@@ -1,9 +1,4 @@
-use std::marker;
-
-use crate::failure;
-use crate::failure::wire::Fault;
-use crate::message::ack;
-use crate::protocol::method::{basic, queue};
+use crate::protocol::method::{basic, pulls, queue};
 use crate::protocol::wire::frame;
 
 pub(crate) mod class;
@@ -17,16 +12,24 @@ pub(crate) const CONTROL_FRAME_CAPACITY: usize =
     frame::OVERHEAD + 4 + 2 + 1 + u8::MAX as usize + 2 + 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Confirm,
+    Transaction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Confirmation {
     Ack,
     Nack { requeue: bool },
 }
 
-pub enum Response<'b, 'd, Consumer> {
+pub enum Response<'c, 'b, 'd, Consumer> {
     Empty(method::Kind),
+    FlowOk(bool),
     QueueDeclareOk(queue::DeclareOk<'b, 'd>),
     QueuePurgeOk(queue::PurgeOk),
     QueueDeleteOk(queue::DeleteOk),
+    Get(Option<pulls::Message<'c, 'b, 'd>>),
     BasicConsumeOk(basic::ConsumeOk<'b, 'd>, Consumer),
     BasicConsumeReplayOk,
 }
@@ -36,31 +39,31 @@ pub enum Registration<'b, 'd, Consumer> {
     Replayed,
 }
 
-impl<'b, 'd, Consumer, R: method::Unit> From<R> for Response<'b, 'd, Consumer> {
+impl<Consumer, R: method::Unit> From<R> for Response<'_, '_, '_, Consumer> {
     fn from(reply: R) -> Self {
         Self::Empty(reply.into_kind())
     }
 }
 
-impl<'b, 'd, Consumer> From<queue::DeclareOk<'b, 'd>> for Response<'b, 'd, Consumer> {
+impl<'b, 'd, Consumer> From<queue::DeclareOk<'b, 'd>> for Response<'_, 'b, 'd, Consumer> {
     fn from(reply: queue::DeclareOk<'b, 'd>) -> Self {
         Self::QueueDeclareOk(reply)
     }
 }
 
-impl<'b, 'd, Consumer> From<queue::PurgeOk> for Response<'b, 'd, Consumer> {
+impl<Consumer> From<queue::PurgeOk> for Response<'_, '_, '_, Consumer> {
     fn from(reply: queue::PurgeOk) -> Self {
         Self::QueuePurgeOk(reply)
     }
 }
 
-impl<'b, 'd, Consumer> From<queue::DeleteOk> for Response<'b, 'd, Consumer> {
+impl<Consumer> From<queue::DeleteOk> for Response<'_, '_, '_, Consumer> {
     fn from(reply: queue::DeleteOk) -> Self {
         Self::QueueDeleteOk(reply)
     }
 }
 
-impl<'b, 'd, Consumer> From<Registration<'b, 'd, Consumer>> for Response<'b, 'd, Consumer> {
+impl<'b, 'd, Consumer> From<Registration<'b, 'd, Consumer>> for Response<'_, 'b, 'd, Consumer> {
     fn from(done: Registration<'b, 'd, Consumer>) -> Self {
         match done {
             Registration::Registered(reply, key) => Self::BasicConsumeOk(reply, key),
@@ -69,74 +72,17 @@ impl<'b, 'd, Consumer> From<Registration<'b, 'd, Consumer>> for Response<'b, 'd,
     }
 }
 
-/// A consumer identity bound to the acknowledgement mode sent on the wire.
-pub struct ConsumerKey<Consumer, M = ack::Manual> {
-    inner: Consumer,
-    mode: marker::PhantomData<fn() -> M>,
-}
-
-impl<Consumer, M> ConsumerKey<Consumer, M> {
-    fn new(inner: Consumer) -> Self {
-        Self {
-            inner,
-            mode: marker::PhantomData,
-        }
-    }
-
-    pub(crate) const fn inner(&self) -> &Consumer {
-        &self.inner
-    }
-
-    pub(crate) fn into_inner(self) -> Consumer {
-        self.inner
-    }
-}
-
-pub struct Consumer<'b, 'd, Key, M = ack::Manual> {
-    pub method: basic::ConsumeOk<'b, 'd>,
-    pub key: ConsumerKey<Key, M>,
-}
-
-impl<'b, 'd, Key, M> method::Finish<Registration<'b, 'd, Key>> for Consumer<'b, 'd, Key, M> {
-    fn finish(input: Registration<'b, 'd, Key>) -> Result<Self, failure::Error> {
-        use failure::wire::Consumer;
-
-        match input {
-            Registration::Registered(method, key) => Ok(Self {
-                method,
-                key: ConsumerKey::new(key),
-            }),
-            Registration::Replayed => Err(failure::Error::Protocol(Fault::Consumer {
-                expected: Consumer::New,
-                actual: Consumer::Replay,
-            })),
-        }
-    }
-}
-
-impl<'b, 'd, Consumer> Response<'b, 'd, Consumer> {
+impl<Consumer> Response<'_, '_, '_, Consumer> {
     pub(crate) const fn kind(&self) -> method::Kind {
         match self {
             Self::Empty(kind) => *kind,
+            Self::FlowOk(_) => method::Kind::FlowOk,
             Self::QueueDeclareOk(_) => method::Kind::QueueDeclare,
             Self::QueuePurgeOk(_) => method::Kind::QueuePurge,
             Self::QueueDeleteOk(_) => method::Kind::QueueDelete,
+            Self::Get(_) => method::Kind::Get,
             Self::BasicConsumeOk(_, _) | Self::BasicConsumeReplayOk => method::Kind::Consume,
         }
-    }
-
-    pub(crate) fn try_map<Mapped>(
-        self,
-        map: impl FnOnce(Consumer) -> Result<Mapped, failure::Error>,
-    ) -> Result<Response<'b, 'd, Mapped>, failure::Error> {
-        Ok(match self {
-            Self::Empty(kind) => Response::Empty(kind),
-            Self::QueueDeclareOk(value) => Response::QueueDeclareOk(value),
-            Self::QueuePurgeOk(value) => Response::QueuePurgeOk(value),
-            Self::QueueDeleteOk(value) => Response::QueueDeleteOk(value),
-            Self::BasicConsumeOk(value, key) => Response::BasicConsumeOk(value, map(key)?),
-            Self::BasicConsumeReplayOk => Response::BasicConsumeReplayOk,
-        })
     }
 }
 

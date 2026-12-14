@@ -14,15 +14,23 @@ members = ["fiber"]
 resolver = "2"
 
 [workspace.package]
-version = "0.42.1"
+version = "0.43.0"
 rust-version = "1.100"
 
+[workspace.lints.clippy]
+err_expect = "allow"
+
+[lints]
+workspace = true
+
 [dependencies]
-dope = "0.75"
-o3 = "0.60"
+dope-fiber = "0.80.0"
+dope = "0.80.0"
+o3 = "0.65.0"
+pin-project = "1.2.0"
 
 [dev-dependencies]
-dope-test = "0.75"
+dope-test = "0.80.0"
 
 [profile.release]
 panic = "abort"

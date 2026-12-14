@@ -12,6 +12,3 @@ pub mod phase;
 mod tune;
 pub use tune::Tune;
 pub mod wire;
-
-mod duplex;
-pub use duplex::Duplex;

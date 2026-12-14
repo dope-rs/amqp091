@@ -9,12 +9,15 @@ license = "MIT"
 repository = "https://github.com/dope-rs/amqp091"
 readme = "../README.md"
 
+[lints]
+workspace = true
+
 [dependencies]
-dope = "0.75"
-dope-fiber = "0.75"
-dope-amqp091 = { path = "..", version = "0.42.1" }
-o3 = "0.60"
+dope = "0.80.0"
+dope-fiber = "0.80.0"
+dope-amqp091 = { path = "..", version = "0.43.0" }
+o3 = "0.65.0"
+pin-project = "1.2.0"
 
 [dev-dependencies]
-dope-test = "0.75"
-pin-project = "1.1.13"
+dope-test = "0.80.0"

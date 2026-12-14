@@ -1,6 +1,6 @@
-use std::mem;
+use std::{mem, ptr};
 
-use o3::depot::arena::pool::Shared;
+use o3::depot::arena::pool;
 use o3::mem::rc;
 
 use crate::failure::{self, terminal};
@@ -9,14 +9,14 @@ use crate::protocol::wire::text::resident;
 /// Internal, route-erased retained reference used by channel state.
 #[derive(Debug)]
 #[repr(transparent)]
-pub(crate) struct Lease<'c, 'b, 'd>(Shared<'c, terminal::Payload<'b, 'd>>);
+pub struct Lease<'c, 'b, 'd>(pool::raw::Shared<'c, terminal::Payload<'b, 'd>>);
 
 impl<'c, 'b, 'd> Lease<'c, 'b, 'd> {
-    pub(super) const fn new(lease: Shared<'c, terminal::Payload<'b, 'd>>) -> Self {
+    pub(super) const fn new(lease: pool::raw::Shared<'c, terminal::Payload<'b, 'd>>) -> Self {
         Self(lease)
     }
 
-    pub(crate) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.0.generation
     }
 
@@ -24,8 +24,8 @@ impl<'c, 'b, 'd> Lease<'c, 'b, 'd> {
         &self.0.error
     }
 
-    pub(crate) fn is_same(&self, other: &Self) -> bool {
-        self.0.is_same(&other.0)
+    pub fn is_same(&self, other: &Self) -> bool {
+        ptr::eq::<terminal::Payload<'b, 'd>>(&*self.0, &*other.0)
     }
 }
 

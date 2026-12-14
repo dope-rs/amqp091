@@ -36,6 +36,11 @@ pub(crate) fn short(payload: &[u8], offset: usize) -> Result<(&str, usize), Erro
     ))
 }
 
+pub(crate) fn route_key(payload: &[u8]) -> Result<&str, Error> {
+    let (_, offset) = short(payload, 6)?;
+    short(payload, offset).map(|(key, _)| key)
+}
+
 pub(crate) fn check(actual: &[u8], expected: &[u8]) -> Result<(), Error> {
     if actual == expected {
         Ok(())

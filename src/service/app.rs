@@ -7,9 +7,11 @@ use dope::manifold::service::health;
 
 use crate::service;
 
+type Connector<const ID: u8> = plan::Plan<KeyTag<ID>, 1, plan::Standard, plan::External>;
+
 /// AMQP-validated connector plan derived from its matching storage plan.
 #[repr(transparent)]
-pub struct Plan<const ID: u8>(plan::Plan<KeyTag<ID>, 1, plan::Standard, plan::External>);
+pub struct Plan<const ID: u8>(Connector<ID>);
 
 #[derive(Debug)]
 pub enum Error {
@@ -30,21 +32,20 @@ impl<const ID: u8> Plan<ID> {
         if let Some(age) = source.max_age {
             spec = spec.with_ttl(age);
         }
-        plan::Plan::<KeyTag<ID>, 1, plan::Standard, plan::External>::new(
-            source.plan.transport.staging.capacity().count().get(),
-            spec,
-        )
-        .map(Self)
-        .map_err(Error::Claim)
+        Connector::new(source.plan.transport.staging.capacity().count().get(), spec)
+            .map(Self)
+            .map_err(Error::Claim)
     }
 
     /// Releases the generic topology plan after AMQP validation.
-    pub fn into_inner(self) -> plan::Plan<KeyTag<ID>, 1, plan::Standard, plan::External> {
+    pub fn into_inner(self) -> Connector<ID> {
         self.0
     }
 }
 
 impl<const ID: u8> settings::Resource for Plan<ID> {
+    type Domains = <Connector<ID> as settings::Resource>::Domains;
+
     fn include_in(&self, needs: claim::Needs) -> Result<claim::Needs, errors::Claim> {
         self.0.include_in(needs)
     }

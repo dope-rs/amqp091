@@ -9,13 +9,13 @@ use crate::protocol::topology::records::queue;
 use crate::protocol::wire::text::{resident, short};
 use crate::protocol::{self, method, topology};
 use crate::state::channel::consumer::{access, delivery};
-use crate::state::channel::methods::{entry, flight};
+use crate::state::channel::methods::{entries, flight};
 use crate::state::channel::{self, consumer, methods};
 
 struct Front<'a, 'c, 'b, 'd, const ID: u8> {
     key: methods::MethodKey,
     wakes: store::Store<'d>,
-    member: methods::Member<'a, 'c, 'b, 'd, methods::Plane>,
+    member: methods::Member<'a, 'c, 'b, 'd>,
     flight: &'a mut flight::Flight<'c, 'b, 'd, ID>,
 }
 
@@ -27,34 +27,24 @@ pub(crate) struct Turn<'a, 'r, 'c, 'b, 'd, const ID: u8> {
 }
 
 impl<'c, 'b, 'a, 'd, const ID: u8> Front<'a, 'c, 'b, 'd, ID> {
-    fn fail(owner: &'a mut methods::Methods<'c, 'b, 'd, ID>) -> Option<Self> {
-        let (cursor, flight, wakes) = methods::Slot::front(owner)?;
-        let key = cursor.key();
-        let member = cursor.release();
+    fn peek(owner: &'a mut methods::Methods<'c, 'b, 'd, ID>) -> Option<Self> {
+        let member = owner.order.front()?;
         Some(Self {
-            key,
-            wakes,
+            key: methods::MethodKey::from_raw(member.key()),
+            wakes: owner.wakes,
             member,
-            flight,
+            flight: &mut owner.flight,
         })
     }
 
     fn take(owner: &'a mut methods::Methods<'c, 'b, 'd, ID>) -> Result<Self, wire::Fault> {
-        let (cursor, flight, wakes) =
-            methods::Slot::front(owner).ok_or(wire::Fault::MethodState {
-                method: None,
-                expected: turn::Method::Pending,
-                actual: turn::Method::Missing,
-            })?;
-        let key = cursor.key();
-        flight.check(key)?;
-        let member = cursor.release();
-        Ok(Self {
-            key,
-            wakes,
-            member,
-            flight,
-        })
+        let front = Self::peek(owner).ok_or(wire::Fault::MethodState {
+            method: None,
+            expected: turn::Method::Pending,
+            actual: turn::Method::Missing,
+        })?;
+        front.flight.check(front.key)?;
+        Ok(front)
     }
 
     fn begin(
@@ -62,10 +52,10 @@ impl<'c, 'b, 'a, 'd, const ID: u8> Front<'a, 'c, 'b, 'd, ID> {
         expect: method::Kind,
     ) -> Result<Self, wire::Fault> {
         let front = Self::take(owner)?;
-        if front.member.get().expect == expect {
+        let expected = front.member.get().expect;
+        if expected == expect {
             return Ok(front);
         }
-        let expected = front.member.get().expect;
         Err(wire::Fault::Response {
             expected,
             actual: expect,
@@ -73,14 +63,24 @@ impl<'c, 'b, 'a, 'd, const ID: u8> Front<'a, 'c, 'b, 'd, ID> {
     }
 
     fn discard(self) {
-        self.member.remove().discard();
+        self.member.discard();
     }
 
     fn reply(
         self,
-        outcome: Result<protocol::Response<'b, 'd, consumer::Key>, terminal::Outcome<'c, 'b, 'd>>,
+        outcome: Result<
+            protocol::Response<'c, 'b, 'd, consumer::Key>,
+            terminal::Outcome<'c, 'b, 'd>,
+        >,
     ) {
-        self.member.remove().reply(outcome, self.wakes);
+        let state = self.member.get();
+        if state.origin == entries::Origin::User {
+            let expect = state.expect;
+            let pending = self.member.complete(entries::Ready { expect, outcome });
+            self.wakes.wake_once(&pending.waker);
+        } else {
+            self.member.discard();
+        }
     }
 }
 
@@ -100,22 +100,22 @@ impl<'r, 'c, 'b, 'a, 'd, const ID: u8> Turn<'a, 'r, 'c, 'b, 'd, ID> {
     }
 }
 
-impl<'r, 'c, 'b, 'd, const ID: u8> Turn<'_, 'r, 'c, 'b, 'd, ID> {
+impl<'c, 'b, 'd, const ID: u8> Turn<'_, '_, 'c, 'b, 'd, ID> {
     pub(crate) fn cancel(
         &mut self,
-        ok: basic::CancelOk<'d>,
+        ok: basic::CancelOk<resident::Exact<'d>>,
     ) -> Result<methods::Next<'b, 'd>, failure::Error<resident::Short<'b, 'd>>> {
         let front = Front::begin(self.methods, method::Kind::CancelOk)
             .map_err(failure::Error::<resident::Short<'b, 'd>>::Protocol)?;
         let expected = match &front.member.get().outbound {
-            entry::Outbound::Consumer(key) => self.consumers.retiree(*key)?,
-            entry::Outbound::Orphan(tag) => tag.try_clone().map_err(|error| failure::Error::<
+            entries::Outbound::Consumer(key) => self.consumers.retiree(*key)?,
+            entries::Outbound::Orphan(tag) => tag.try_clone().map_err(|error| failure::Error::<
                 resident::Short<'b, 'd>,
             >::Resident {
                 target: wire::Allocation::BrokerConsumer,
                 error: wire::Resident::Retain(error),
             })?,
-            entry::Outbound::None | entry::Outbound::Close => {
+            entries::Outbound::None | entries::Outbound::Close => {
                 let actual = front.member.get().control();
                 let method = num::NonZero::from(front.key);
                 return Err(failure::Error::Protocol(wire::Fault::MethodControl {
@@ -133,7 +133,6 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Turn<'_, 'r, 'c, 'b, 'd, ID> {
         }
         let origin = front.member.get().origin;
         let retire = front.member.get().retiree();
-        // Controls are detached or replay-owned and cannot retain Flight work.
         front.discard();
         let freed = match retire {
             Some(key) => self.consumers.detach(key, self.deliveries),
@@ -155,7 +154,7 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Turn<'_, 'r, 'c, 'b, 'd, ID> {
     pub(crate) fn complete(
         &mut self,
         topo: &mut topology::State<'_, 'c, 'b, 'd, ID>,
-        reply: protocol::Response<'b, 'd, consumer::Key>,
+        reply: protocol::Response<'c, 'b, 'd, consumer::Key>,
     ) -> Result<(methods::Next<'b, 'd>, Option<queue::Delete<'d, ID>>), failure::Error> {
         let expect = reply.kind();
         let front = Front::begin(self.methods, expect).map_err(failure::Error::Protocol)?;
@@ -179,7 +178,7 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Turn<'_, 'r, 'c, 'b, 'd, ID> {
         if expect == method::Kind::Open {
             topo.track();
         }
-        let detach = origin == entry::Origin::Detached && expect == method::Kind::Open;
+        let detach = origin == entries::Origin::Detached && expect == method::Kind::Open;
         front.reply(Ok(reply));
         if detach {
             return Ok((
@@ -206,14 +205,14 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Turn<'_, 'r, 'c, 'b, 'd, ID> {
         let (reply, cancel) = match consumer {
             flight::Consumer::Named(consumer) => {
                 let key = consumer.key();
-                let pending = match self.consumers.named(key, name) {
+                let pending = match self.consumers.registry.named(key, name) {
                     Ok(pending) => pending,
                     Err(error) => {
                         consumer.restore();
                         return Err(error);
                     }
                 };
-                if origin == entry::Origin::Detached {
+                if origin == entries::Origin::Detached {
                     let key = consumer.commit();
                     pending.retire();
                     (None, Some(consumer::Cancel::Tracked(key)))
@@ -233,7 +232,7 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Turn<'_, 'r, 'c, 'b, 'd, ID> {
             }
             flight::Consumer::Fresh(consumer) => {
                 let key = consumer.key();
-                let pending = match self.consumers.fresh(key, name) {
+                let pending = match self.consumers.registry.fresh(key, name) {
                     Ok(pending) => pending,
                     Err(error) => {
                         consumer.restore();
@@ -241,7 +240,7 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Turn<'_, 'r, 'c, 'b, 'd, ID> {
                     }
                 };
                 let (key, writer) = consumer.commit();
-                if origin == entry::Origin::Detached {
+                if origin == entries::Origin::Detached {
                     pending.retire(writer);
                     (None, Some(consumer::Cancel::Tracked(key)))
                 } else {
@@ -256,7 +255,7 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Turn<'_, 'r, 'c, 'b, 'd, ID> {
                 use consumer::replay::Completion;
 
                 let key = consumer.key();
-                let replay = match self.consumers.finish(key, name) {
+                let replay = match self.consumers.registry.finish(key, name) {
                     Ok(replay) => replay,
                     Err(error) => {
                         consumer.restore();
@@ -268,7 +267,7 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Turn<'_, 'r, 'c, 'b, 'd, ID> {
                     Completion::Canceled(tag) => Some(consumer::Cancel::Orphan(tag)),
                     Completion::Active | Completion::Retiring => None,
                 };
-                let reply = (origin == entry::Origin::User)
+                let reply = (origin == entries::Origin::User)
                     .then_some(protocol::Response::from(protocol::Registration::Replayed));
                 (reply, cancel)
             }
@@ -279,7 +278,7 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Turn<'_, 'r, 'c, 'b, 'd, ID> {
             front.discard();
         }
         match cancel {
-            Some(consumer::Cancel::Orphan(tag)) if origin == entry::Origin::Replay => {
+            Some(consumer::Cancel::Orphan(tag)) if origin == entries::Origin::Replay => {
                 Ok(methods::Next::ReplayCancel {
                     cancel: tag,
                     freed: channel::Freed::Available,
@@ -293,7 +292,6 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Turn<'_, 'r, 'c, 'b, 'd, ID> {
         }
     }
 
-    #[inline(never)]
     pub(crate) fn fail(
         &mut self,
         topo: &mut topology::State<'_, 'c, 'b, 'd, ID>,
@@ -301,9 +299,9 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Turn<'_, 'r, 'c, 'b, 'd, ID> {
     ) {
         let rollback = self.methods.flight.cancel(topo);
         self.consumers.rollback(rollback);
-        while let Some(front) = Front::fail(self.methods) {
+        while let Some(front) = Front::peek(self.methods) {
             let retire = front.member.get().retiree();
-            if front.member.get().origin == entry::Origin::User {
+            if front.member.get().origin == entries::Origin::User {
                 let outcome = terminal::Outcome::retain(cause);
                 front.reply(Err(outcome));
             } else {
@@ -316,8 +314,8 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Turn<'_, 'r, 'c, 'b, 'd, ID> {
         self.consumers.disconnect();
     }
 
-    fn next(&mut self, origin: entry::Origin, freed: channel::Freed) -> methods::Next<'b, 'd> {
-        if origin == entry::Origin::Replay {
+    fn next(&mut self, origin: entries::Origin, freed: channel::Freed) -> methods::Next<'b, 'd> {
+        if origin == entries::Origin::Replay {
             let (pending, next) = self.methods.next::<true>();
             return match next {
                 Some(next) => methods::Next::Resume { next, freed },

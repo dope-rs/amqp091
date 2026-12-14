@@ -9,7 +9,7 @@ pub(crate) struct Fault<'b, 'd, P> {
     policy: marker::PhantomData<P>,
 }
 
-impl<'b, 'd> Fault<'b, 'd, recovery::Session> {
+impl Fault<'_, '_, recovery::Session> {
     pub(crate) fn session(error: failure::Error) -> Self {
         Self::new(error.into())
     }

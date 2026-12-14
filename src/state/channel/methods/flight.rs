@@ -4,6 +4,7 @@ use o3::mem::rc;
 
 use crate::failure::wire::{self, turn};
 use crate::protocol::topology;
+use crate::protocol::topology::records::queue::Declare;
 use crate::protocol::wire::Fingerprint;
 use crate::protocol::wire::schema::queues;
 use crate::protocol::wire::text::{resident, short};
@@ -80,7 +81,7 @@ impl<const ID: u8> Named<'_, '_, '_, '_, ID> {
     }
 }
 
-impl<'c, 'b, 'd, const ID: u8> Fresh<'_, 'c, 'b, 'd, ID> {
+impl<'b, const ID: u8> Fresh<'_, '_, 'b, '_, ID> {
     pub(crate) const fn key(&self) -> consumer::Key {
         self.key
     }
@@ -139,7 +140,7 @@ impl<'c, 'b, 'd, const ID: u8> Flight<'c, 'b, 'd, ID> {
         Self { head: None }
     }
 
-    pub(super) fn replays(&self, key: consumer::Key) -> bool {
+    pub(in crate::state::channel) fn is_replay(&self, key: consumer::Key) -> bool {
         self.head.as_ref().is_some_and(
             |head| matches!(head.response, Prepared::ConsumerReplay(actual) if actual == key),
         )
@@ -232,8 +233,8 @@ impl<'c, 'b, 'd, const ID: u8> Flight<'c, 'b, 'd, ID> {
                     let hash = Fingerprint::of(value.value().as_bytes()).get();
                     let (name, work) = match work {
                         Some(topology::Work::QueueDeclare(record, plan)) => {
-                            let (stored, name) = writer.commit_pair(value.into(), hash);
-                            let key = topo.declare(record, plan, Some(stored));
+                            let (stored, name) = writer.commit_name(value, hash);
+                            let key = Declare::install(topo, record, plan, Some(stored));
                             (
                                 name,
                                 Some(topology::Work::QueueRedeclare {

@@ -19,10 +19,6 @@ impl method::Request for Select {
     type Response = SelectOk;
 }
 
-impl<'d> method::Op<'d> for Select {
-    type Output<'b, Consumer> = ();
-}
-
 pub struct SelectOk;
 
 impl method::Spec for SelectOk {

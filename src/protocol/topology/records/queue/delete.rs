@@ -2,11 +2,10 @@ use o3::buffer::resident::Budget;
 
 use crate::failure;
 use crate::protocol::topology::records::queue::Key;
-use crate::protocol::wire::bytes;
 use crate::protocol::wire::text::short;
 
 pub(crate) struct Delete<'d, const ID: u8> {
-    record: bytes::Field<'d>,
+    record: short::Field<'d>,
     queue: Option<Key<'d, ID>>,
 }
 
@@ -17,7 +16,7 @@ impl<'d, const ID: u8> Delete<'d, ID> {
         name: short::Name<'_>,
     ) -> Result<Self, failure::Error> {
         Ok(Self {
-            record: bytes::Field::capture(budget, name)?,
+            record: short::Field::capture(budget, name)?,
             queue,
         })
     }

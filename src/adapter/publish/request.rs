@@ -26,7 +26,7 @@ pub(super) struct Checked<'exchange, 'key, 'properties, 'body> {
 
 impl<'exchange, 'key, 'properties, 'body> Request<'exchange, 'key, 'properties, 'body> {
     pub(super) fn check(
-        self,
+        &self,
         limit: limit::Limit,
     ) -> Result<Checked<'exchange, 'key, 'properties, 'body>, failure::Error> {
         let exchange = short::Short::resource(self.exchange, short::Resource::Exchange)?;

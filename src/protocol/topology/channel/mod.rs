@@ -1,17 +1,15 @@
 pub(in crate::protocol::topology) mod bindings;
-pub(in crate::protocol::topology) mod exchange;
 pub(in crate::protocol::topology) mod head;
 
 use o3::alloc;
-use o3::depot::arena::slab;
+use o3::depot::arena::slab::{self, entries::Interior};
 use o3::mem::rc;
 
 use self::bindings::Bindings;
-use self::exchange::Exchanges;
 use self::head::Head;
 use crate::failure::wire::turn;
 use crate::failure::{self, wire};
-use crate::protocol::topology::records::queue;
+use crate::protocol::topology::records::{exchange, queue};
 use crate::protocol::topology::{Plan, Record, graph, need, store};
 use crate::protocol::wire::Fingerprint;
 use crate::protocol::wire::text::{resident, short};
@@ -36,14 +34,15 @@ pub(crate) struct Local<'d, const ID: u8> {
 
 pub(crate) struct Table<'c, 'd, const ID: u8> {
     pub(in crate::protocol::topology) queues: store::QueueStore<'c, 'd, ID>,
-    pub(in crate::protocol::topology) exchanges: Exchanges<'c, 'd, ID>,
+    pub(in crate::protocol::topology) exchanges: store::Dense<'c, exchange::Declare<'d>>,
     pub(in crate::protocol::topology) bindings: Bindings<'c, 'd, ID>,
 }
 
 pub(crate) struct State<'a, 'c, 'b, 'd, const ID: u8> {
     pub(super) local: &'a mut Local<'d, ID>,
     pub(super) topology: &'a mut Table<'c, 'd, ID>,
-    pub(super) values: &'c slab::Cell<queue::Declare<'b, 'd>, queue::Tag, { u32::MAX }, false>,
+    pub(super) values:
+        &'c slab::Store<queue::Declare<'b, 'd>, queue::Tag, { u32::MAX }, 1, Interior>,
 }
 
 impl<const ID: u8> Local<'_, ID> {
@@ -68,18 +67,18 @@ impl<'c, 'd, const ID: u8> Table<'c, 'd, ID> {
     pub(crate) fn try_new(
         plan: Plan,
         permits: &crate::permits::Registry<'c, 'd>,
+        leaves: store::Leaves<'c>,
     ) -> Result<Self, alloc::Error> {
         let owner = store::Owner::new();
+        let store::Leaves {
+            named,
+            bound,
+            linked,
+        } = leaves;
         Ok(Self {
-            queues: store::QueueStore::try_new(plan.queue.index, owner, permits)?,
-            exchanges: Exchanges::try_new(plan.exchange.slots, plan.exchange.index, permits)?,
-            bindings: Bindings::try_new(
-                plan.queue_bind.slots,
-                plan.queue_bind.index,
-                plan.exchange_bind.slots,
-                plan.exchange_bind.index,
-                permits,
-            )?,
+            queues: store::QueueStore::try_new(plan.queue, owner, permits)?,
+            exchanges: store::Dense::try_new(plan.exchange, named)?,
+            bindings: Bindings::try_new(plan.queue_bind, plan.exchange_bind, bound, linked)?,
         })
     }
 }
@@ -88,7 +87,7 @@ impl<'a, 'c, 'b, 'd, const ID: u8> State<'a, 'c, 'b, 'd, ID> {
     pub(crate) const fn new(
         local: &'a mut Local<'d, ID>,
         topo: &'a mut Table<'c, 'd, ID>,
-        values: &'c slab::Cell<queue::Declare<'b, 'd>, queue::Tag, { u32::MAX }, false>,
+        values: &'c slab::Store<queue::Declare<'b, 'd>, queue::Tag, { u32::MAX }, 1, Interior>,
     ) -> Self {
         Self {
             local,
@@ -136,7 +135,7 @@ impl<'a, 'c, 'b, 'd, const ID: u8> State<'a, 'c, 'b, 'd, ID> {
     ) -> Result<Option<resident::Short<'b, 'd>>, rc::Error> {
         self.values
             .entry(key.into_parts().0.parts())
-            .map(|entry| entry.value().try_name())
+            .map(|entry| entry.get().try_name())
             .transpose()
     }
 
@@ -164,25 +163,24 @@ impl<'a, 'c, 'b, 'd, const ID: u8> State<'a, 'c, 'b, 'd, ID> {
                 actual,
             })
         };
-        let queue = record.value_mut();
+        let queue = record.get_mut();
         if !queue.user_name().is_empty() {
             return Err(failure(turn::Identity::User));
         }
-        let id = queue
-            .server_name
-            .take()
-            .ok_or_else(|| failure(turn::Identity::Vacant))?;
-        match id.try_writer() {
-            Ok(writer) => {
+        match resident::Name::try_writer(&mut queue.server_name) {
+            Some(writer) => {
                 let entry = self.topology.queues.detach(record, writer.hash());
                 Ok(Refresh {
                     entry: Identity::Detached(entry),
                     writer,
                 })
             }
-            Err(id) => {
-                let hash = id.hash();
-                queue.server_name = Some(id);
+            None => {
+                let hash = queue
+                    .server_name
+                    .as_ref()
+                    .ok_or_else(|| failure(turn::Identity::Vacant))?
+                    .hash();
                 let writer = ids
                     .try_writer()
                     .ok_or_else(|| failure::Error::Capacity(wire::Capacity::TopologyIdentity))?;
@@ -201,7 +199,7 @@ impl<'a, 'c, 'b, 'd, const ID: u8> State<'a, 'c, 'b, 'd, ID> {
         let key = spec.queue_key();
         if let Some(key) = key {
             let entry = self.values.entry(key.into_parts().0.parts())?;
-            let hash = entry.value().hash();
+            let hash = entry.get().hash();
             self.topology.queues.detach(entry, hash).discard();
         }
         self.topology.bindings.forget_queue(key, spec.name().into());
@@ -209,11 +207,11 @@ impl<'a, 'c, 'b, 'd, const ID: u8> State<'a, 'c, 'b, 'd, ID> {
     }
 
     pub(super) fn forget_route(&mut self, name: short::Short<'_>) {
-        self.topology.exchanges.forget(name);
+        self.topology.exchanges.remove(exchange::Named::of(name));
         self.topology.bindings.forget_route(name);
     }
 
-    pub(super) fn remove_queue(&mut self, spec: &queue::Bind<'d, ID>) {
+    pub(super) fn remove_queue(&mut self, spec: &queue::Bind<'d, ID, true>) {
         let record = match spec.key() {
             Some(key) => {
                 let Some(record) = self.values.entry(key.into_parts().0.parts()) else {
@@ -283,7 +281,7 @@ impl<'c, 'b, 'd, const ID: u8> Refresh<'c, 'b, 'd, ID> {
         };
         let key = entry.key();
         let hash = Fingerprint::of(value.value().as_bytes()).get();
-        let (stored, name) = self.writer.commit_pair(value.into(), hash);
+        let (stored, name) = self.writer.commit_name(value, hash);
         entry.value_mut().server_name = Some(stored);
         drop(target.topology.queues.index(entry, hash));
         (key, name.into())

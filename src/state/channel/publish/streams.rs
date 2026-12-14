@@ -1,18 +1,19 @@
 use std::num;
 
-use crate::failure::{self, wire};
+use crate::failure::{self, wire::Capacity};
+use crate::service::{Coord, cancel::Ticket};
+use crate::state::channel::cancel::lanes;
+use crate::state::channels;
 
 pub(crate) struct Flight {
     last: Option<Key>,
     active: Option<Key>,
 }
 
+pub(crate) struct Idle<'a>(&'a mut Flight);
+
 pub(crate) struct Active<'a> {
     active: &'a mut Option<Key>,
-}
-
-pub(crate) struct Vacant<'a> {
-    flight: &'a mut Flight,
 }
 
 #[repr(transparent)]
@@ -31,27 +32,64 @@ impl Key {
     }
 }
 
-impl Active<'_> {
-    pub(crate) fn finish(self) {
-        *self.active = None;
+pub(crate) trait Reply<'o, 'd: 'o, const ID: u8> {
+    fn ticket(&self) -> Option<&Ticket<'o, 'd, lanes::Confirm, ID>>;
+}
+
+impl<'o, 'd: 'o, const ID: u8> Reply<'o, 'd, ID> for () {
+    fn ticket(&self) -> Option<&Ticket<'o, 'd, lanes::Confirm, ID>> {
+        None
     }
 }
 
-impl Vacant<'_> {
-    pub(crate) fn begin<R>(
+impl<'o, 'd: 'o, const ID: u8> Reply<'o, 'd, ID> for Ticket<'o, 'd, lanes::Confirm, ID> {
+    fn ticket(&self) -> Option<&Self> {
+        Some(self)
+    }
+}
+
+impl Idle<'_> {
+    pub(crate) fn try_start<'o, 'd: 'o, const ID: u8>(
         self,
-        admit: impl FnOnce(Key) -> Result<R, failure::Error>,
-    ) -> Result<R, failure::Error> {
-        let key = match self.flight.last {
-            Some(last) => last
-                .next()
-                .ok_or_else(|| failure::Error::Capacity(wire::Capacity::PublishGeneration))?,
-            None => Key::FIRST,
+        owner: &'o Coord<'d, ID>,
+        index: channels::Index<'_, ID>,
+        lease: channels::Lease<'d, ID>,
+        reply: &impl Reply<'o, 'd, ID>,
+    ) -> Result<Ticket<'o, 'd, lanes::Publish, ID>, failure::Error> {
+        let next = match self.0.last {
+            Some(last) => last.next(),
+            None => Some(Key::FIRST),
         };
-        let admitted = admit(key)?;
-        self.flight.last = Some(key);
-        self.flight.active = Some(key);
-        Ok(admitted)
+        let result = match next {
+            Some(key) => Ticket::try_new(
+                owner,
+                index,
+                lease,
+                lanes::Slot::<lanes::Publish>::ZERO,
+                key,
+            )
+            .map_err(failure::Error::Cancellation),
+            None => Err(failure::Error::Capacity(Capacity::PublishGeneration)),
+        };
+        match result {
+            Ok(ticket) => {
+                self.0.last = Some(ticket.identity());
+                self.0.active = Some(ticket.identity());
+                Ok(ticket)
+            }
+            Err(error) => {
+                if let Some(ack) = reply.ticket() {
+                    ack.complete();
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Active<'_> {
+    pub(crate) fn finish(self) {
+        *self.active = None;
     }
 }
 
@@ -63,11 +101,8 @@ impl Flight {
         }
     }
 
-    pub(crate) fn vacant(&mut self) -> Option<Vacant<'_>> {
-        if self.active.is_some() {
-            return None;
-        }
-        Some(Vacant { flight: self })
+    pub(crate) fn idle(&mut self) -> Option<Idle<'_>> {
+        self.active.is_none().then_some(Idle(self))
     }
 
     pub(crate) fn get(&mut self, key: Key) -> Option<Active<'_>> {
@@ -77,10 +112,6 @@ impl Flight {
         Some(Active {
             active: &mut self.active,
         })
-    }
-
-    pub(crate) fn is_owner(&self, key: Key) -> bool {
-        self.active == Some(key)
     }
 
     pub(crate) const fn is_active(&self) -> bool {
@@ -98,8 +129,7 @@ const _: () = {
     assert!(mem::size_of::<Key>() == mem::size_of::<u64>());
     assert!(mem::size_of::<Option<Key>>() == mem::size_of::<u64>());
     assert!(mem::size_of::<Flight>() == 2 * mem::size_of::<u64>());
-    assert!(mem::size_of::<Active<'static>>() == mem::size_of::<usize>());
-    assert!(mem::size_of::<Vacant<'static>>() == mem::size_of::<usize>());
+    assert!(mem::size_of::<Active<'_>>() == mem::size_of::<usize>());
 };
 
 impl From<Key> for num::NonZero<u64> {

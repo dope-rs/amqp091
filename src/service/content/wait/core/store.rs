@@ -1,15 +1,16 @@
 use std::{cell, mem, num};
 
+use dope::core::driver;
 use dope::core::driver::route::KeyTag;
 use dope::core::driver::schedule::ready;
-use dope::core::driver::{self, route};
 use dope::manifold::client::conn;
 use dope::net::link::egress::lane;
-use o3::buffer::resident;
+use o3::alloc;
+use o3::base::num::Epoch;
+use o3::buffer::{self, resident};
 use o3::depot::capacity;
-use o3::depot::queue::round::{self, phase, values};
-use o3::mem::credit;
-use o3::{alloc, depot};
+use o3::depot::queue::round::{self, values};
+use o3::mem::{credit, quota};
 
 use crate::failure::{self, wire};
 use crate::service::content::pending;
@@ -19,14 +20,15 @@ use crate::service::content::wait::resource::{self, Resource};
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Waiting<'d> {
     target: ready::Retained<'d>,
-    generation: route::Epoch,
-    resource: mem::Discriminant<Resource>,
+    generation: Epoch,
+    kind: Option<resource::Kind>,
+    index: u32,
     demand: num::NonZero<usize>,
 }
 
 pub(in crate::service::content::wait) struct Store<'d> {
     owner: driver::Reference<'d>,
-    body: credit::Ledger,
+    body: quota::Ledger,
     completed_body: cell::Cell<usize>,
     fragments: capacity::Count,
     ready: cell::Cell<u32>,
@@ -37,17 +39,16 @@ pub(in crate::service::content::wait) struct Store<'d> {
 
 impl<'d> Store<'d> {
     pub(in crate::service::content::wait) fn try_new(
-        capacity: lane::LaneCount,
-        bytes: usize,
-        fragments: capacity::Count,
+        capacity: lane::Capacity,
+        frags: capacity::Count,
         resident: resident::Budget<'d>,
         owner: driver::Reference<'d>,
     ) -> Result<Self, alloc::Error> {
         Ok(Self {
             owner,
-            body: credit::Ledger::new(bytes),
+            body: quota::Ledger::new(resident.capacity()),
             completed_body: cell::Cell::new(0),
-            fragments,
+            fragments: frags,
             ready: cell::Cell::new(0),
             owners: cell::Cell::new(0),
             resident,
@@ -55,33 +56,33 @@ impl<'d> Store<'d> {
         })
     }
 
-    pub(in crate::service::content::wait) const fn body(&self) -> &credit::Ledger {
+    pub(in crate::service::content::wait) const fn body(&self) -> &quota::Ledger {
         &self.body
-    }
-
-    pub(in crate::service::content::wait) const fn resident(&self) -> resident::Budget<'d> {
-        self.resident
     }
 
     pub(in crate::service::content::wait) fn complete(
         &self,
         body: usize,
-        fragments: u32,
+        frags: u32,
         resident: bool,
     ) {
-        // Completed payloads retain disjoint ledger debits until recycling.
-        // Their entries and distinct nodes stay within the admitted owner count.
         self.completed_body.set(self.completed_body.get() + body);
-        self.ready.set(self.ready.get() + fragments);
+        self.ready.set(self.ready.get() + frags);
         self.owners.set(self.owners.get() + u32::from(resident));
     }
 
-    pub(in crate::service::content::wait) fn body_exhausted(
+    pub(in crate::service::content::wait) fn body_full(
         &self,
         error: credit::Error,
     ) -> pending::Error {
         let (need, spare) = error.into_parts();
-        // The credit error preserves need > spare; completed owners can release these bytes.
+        let max = self.resident.capacity();
+        if need.get() > max {
+            return pending::Error::Failure(failure::Error::MessageTooLarge {
+                size: need.get() as u64,
+                max,
+            });
+        }
         if need.get() - spare <= self.completed_body.get() {
             pending::Error::Retry(Resource::Body(error))
         } else {
@@ -106,7 +107,7 @@ impl<'d> Store<'d> {
     pub(in crate::service::content::wait) fn register<const ID: u8>(
         &self,
         lane: conn::Lane<'d, KeyTag<ID>>,
-        epoch: route::Epoch,
+        epoch: Epoch,
         resource: Resource,
         target: ready::Target<'d>,
     ) -> Result<(), round::Bounds> {
@@ -123,13 +124,14 @@ impl<'d> Store<'d> {
         let waiting = Waiting {
             target: target.key(),
             generation: epoch,
-            resource: mem::discriminant(&resource),
+            kind: resource.kind(),
+            index: index as u32,
             demand,
         };
         if slot.get() == Some(waiting) {
             return Ok(());
         }
-        match resource.kind() {
+        match waiting.kind {
             Some(kind) => slot.lane(kind.index()).push(waiting),
             None => slot.write(waiting),
         }
@@ -139,7 +141,7 @@ impl<'d> Store<'d> {
     pub(in crate::service::content::wait) fn cancel<const ID: u8>(
         &self,
         lane: conn::Lane<'d, KeyTag<ID>>,
-        epoch: route::Epoch,
+        epoch: Epoch,
     ) -> Result<(), round::Bounds> {
         let index = lane.slot().index().get() as usize;
         let slot = self.waits.try_slot(index)?;
@@ -156,14 +158,14 @@ impl<'d> Store<'d> {
     pub(in crate::service::content::wait) fn wake_route<const ID: u8>(
         &self,
         lane: conn::Lane<'d, KeyTag<ID>>,
-        epoch: route::Epoch,
+        epoch: Epoch,
     ) -> Result<(), round::Bounds> {
         let index = lane.slot().index().get() as usize;
         let slot = self.waits.try_slot(index)?;
         let Some(waiting) = slot.get() else {
             return Ok(());
         };
-        if waiting.generation != epoch || waiting.resource != mem::discriminant(&Resource::Route) {
+        if waiting.generation != epoch || waiting.kind.is_some() {
             return Ok(());
         }
         let _ = slot.take();
@@ -173,7 +175,6 @@ impl<'d> Store<'d> {
 
     pub(in crate::service::content::wait) fn released(&self, release: Release) {
         if release.complete {
-            // Recycling consumes this completed payload's exact return authority.
             self.completed_body
                 .set(self.completed_body.get() - release.body);
             self.ready.set(self.ready.get() - release.fragments);
@@ -186,12 +187,10 @@ impl<'d> Store<'d> {
             target.wake(self.owner);
         }
         if release.body != 0 {
-            let free = self.body.available();
+            let free = self.body.remaining();
             self.wake(resource::Kind::Body, free);
         }
         if release.resident {
-            // Staging uses a separate budget; only its allocator can re-admit.
-            // Retry each retained generation once after an owner releases.
             while let Some(target) = self.take_one(resource::Kind::Staging) {
                 target.wake(self.owner);
             }
@@ -200,7 +199,10 @@ impl<'d> Store<'d> {
                     target.wake(self.owner);
                 }
             } else {
-                self.wake(resource::Kind::Resident, self.resident.available());
+                self.wake(
+                    resource::Kind::Resident,
+                    buffer::raw::Policy::available(self.resident),
+                );
             }
         }
         for _ in 0..release.fragments {
@@ -224,29 +226,28 @@ impl<'d> Store<'d> {
     }
 
     fn take_fit(&self, kind: resource::Kind, free: usize) -> Option<(ready::Retained<'d>, usize)> {
-        use o3::depot::raw::Admit as _;
-
         let queue = self.waits.lane(kind.index());
-        // SAFETY: this thread-bound store invokes no callbacks or wakeups until this
-        // traversal ends; the retained head alone changes this exact topology.
-        let mut front = unsafe { depot::raw::Proof::<_, phase::Ready>::new(queue) }.admit()?;
-        let first = front.index();
+        let first = queue.front()?.index;
         loop {
-            let demand = front.get().demand.get();
+            let waiting = queue.pop_front()?;
+            let demand = waiting.demand.get();
             if demand <= free {
-                return Some((front.pop().target, free - demand));
+                return Some((waiting.target, free - demand));
             }
-            let next = front.rotate();
-            if next.index() == first {
+            self.waits
+                .try_slot(waiting.index as usize)
+                .ok()?
+                .lane(kind.index())
+                .push(waiting);
+            if queue.front()?.index == first {
                 return None;
             }
-            front = next;
         }
     }
 }
 
-const _: () = assert!(mem::size_of::<route::Epoch>() == mem::size_of::<usize>());
-const _: () = assert!(mem::align_of::<route::Epoch>() == mem::align_of::<usize>());
+const _: () = assert!(mem::size_of::<Epoch>() == mem::size_of::<usize>());
+const _: () = assert!(mem::align_of::<Epoch>() == mem::align_of::<usize>());
 const _: () = assert!(mem::size_of::<Waiting<'static>>() == 4 * mem::size_of::<usize>());
 const _: () =
     assert!(mem::size_of::<Option<Waiting<'static>>>() == mem::size_of::<Waiting<'static>>());

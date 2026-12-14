@@ -13,7 +13,5 @@ pub(crate) use work::Work;
 
 use self::records::queue;
 
-type Record<'c, 'b, 'd> = slab::Borrowed<
-    entries::Busy<'c, queue::Declare<'b, 'd>, { u32::MAX }, entries::Interior<false>>,
-    queue::Tag,
->;
+type Record<'c, 'b, 'd> =
+    slab::raw::Occupied<'c, queue::Declare<'b, 'd>, queue::Tag, { u32::MAX }, entries::Interior>;

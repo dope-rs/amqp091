@@ -1,14 +1,15 @@
 use std::hash;
 
+use o3::buffer::storage::text::packed::Capsule;
 use o3::mem::rc;
 
-use crate::protocol::wire::text::{self, resident};
+use crate::protocol::wire::text::resident;
 
 #[derive(Debug)]
 pub(super) enum Inner<'b, 'd> {
     Exact(resident::Exact<'d>),
     Identity(resident::Identity<'b>),
-    Capsule(text::raw::Capsule<'d>),
+    Capsule(Capsule<'d>),
 }
 
 #[derive(Debug)]
@@ -24,7 +25,7 @@ impl AsRef<str> for Short<'_, '_> {
     }
 }
 
-impl<'b, 'd> Short<'b, 'd> {
+impl<'b> Short<'b, '_> {
     pub fn identity(&self) -> Option<&resident::Identity<'b>> {
         match &self.0 {
             Inner::Identity(value) => Some(value),
@@ -33,20 +34,20 @@ impl<'b, 'd> Short<'b, 'd> {
     }
 }
 
-impl<'b, 'd> From<resident::Exact<'d>> for Short<'b, 'd> {
+impl<'d> From<resident::Exact<'d>> for Short<'_, 'd> {
     fn from(value: resident::Exact<'d>) -> Self {
         Self(Inner::Exact(value))
     }
 }
 
-impl<'b, 'd> From<resident::Identity<'b>> for Short<'b, 'd> {
+impl<'b> From<resident::Identity<'b>> for Short<'b, '_> {
     fn from(value: resident::Identity<'b>) -> Self {
         Self(Inner::Identity(value))
     }
 }
 
-impl<'b, 'd> From<text::raw::Capsule<'d>> for Short<'b, 'd> {
-    fn from(value: text::raw::Capsule<'d>) -> Self {
+impl<'d> Short<'_, 'd> {
+    pub(in crate::protocol::wire) fn capsule(value: Capsule<'d>) -> Self {
         Self(Inner::Capsule(value))
     }
 }

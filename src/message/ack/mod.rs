@@ -10,7 +10,7 @@ pub struct Auto;
 pub struct Manual;
 
 /// Exactly one AMQP disposition for one received delivery.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Disposition {
     Ack,
     Nack { requeue: bool },

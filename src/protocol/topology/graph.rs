@@ -1,5 +1,6 @@
-use o3::depot::arena::slab;
+use o3::depot::arena::slab::{self, entries::Interior};
 
+use crate::protocol::Mode;
 use crate::protocol::topology::records::{self, exchange, queue};
 use crate::protocol::topology::{Local, Record, Table};
 use crate::protocol::wire::text::short;
@@ -7,14 +8,14 @@ use crate::protocol::wire::text::short;
 pub(crate) struct Graph<'a, 'c, 'b, 'd, const ID: u8> {
     local: &'a Local<'d, ID>,
     topology: &'a Table<'c, 'd, ID>,
-    values: &'c slab::Cell<queue::Declare<'b, 'd>, queue::Tag, { u32::MAX }, false>,
+    values: &'c slab::Store<queue::Declare<'b, 'd>, queue::Tag, { u32::MAX }, 1, Interior>,
 }
 
 impl<'a, 'c, 'b, 'd, const ID: u8> Graph<'a, 'c, 'b, 'd, ID> {
     pub(crate) const fn new(
         local: &'a Local<'d, ID>,
         topology: &'a Table<'c, 'd, ID>,
-        values: &'c slab::Cell<queue::Declare<'b, 'd>, queue::Tag, { u32::MAX }, false>,
+        values: &'c slab::Store<queue::Declare<'b, 'd>, queue::Tag, { u32::MAX }, 1, Interior>,
     ) -> Self {
         Self {
             local,
@@ -23,11 +24,11 @@ impl<'a, 'c, 'b, 'd, const ID: u8> Graph<'a, 'c, 'b, 'd, ID> {
         }
     }
 
-    pub(crate) const fn head(&self) -> (bool, Option<records::Qos>) {
-        (self.local.head.confirms, self.local.head.qos)
+    pub(crate) const fn head(&self) -> (Option<Mode>, Option<records::Qos>) {
+        (self.local.head.mode, self.local.head.qos)
     }
 
-    pub(crate) const fn current_state(&self) -> &queue::Current<'d, ID> {
+    pub(crate) const fn selection(&self) -> &queue::Current<'d, ID> {
         &self.local.current
     }
 
@@ -36,8 +37,8 @@ impl<'a, 'c, 'b, 'd, const ID: u8> Graph<'a, 'c, 'b, 'd, ID> {
     }
 
     pub(crate) fn has_replay(&self) -> bool {
-        let (confirms, qos) = self.head();
-        confirms
+        let (mode, qos) = self.head();
+        mode.is_some()
             || qos.is_some()
             || self.exchange(0).is_some()
             || !self.values.is_empty()
@@ -46,7 +47,7 @@ impl<'a, 'c, 'b, 'd, const ID: u8> Graph<'a, 'c, 'b, 'd, ID> {
     }
 
     pub(crate) fn exchange(&self, index: usize) -> Option<(usize, &exchange::Declare<'d>)> {
-        let record = self.topology.exchanges.store.get(index)?;
+        let record = self.topology.exchanges.rows().get(index)?;
         Some((index + 1, record))
     }
 
@@ -69,10 +70,12 @@ impl<'a, 'c, 'b, 'd, const ID: u8> Graph<'a, 'c, 'b, 'd, ID> {
         while cursor.next < self.values.capacity() {
             let index = cursor.next;
             cursor.next += 1;
-            let Some(entry) = self.values.entry_at(index as u32) else {
+            let Some(key) = self.topology.queues.row(index) else {
                 continue;
             };
-            let key = queue::Key::from_parts(entry.key(), self.topology.queues.owner);
+            let Some(entry) = self.values.entry(key.into_parts().0.parts()) else {
+                continue;
+            };
             if Some(key) == cursor.current {
                 continue;
             }
@@ -93,12 +96,12 @@ impl<'a, 'c, 'b, 'd, const ID: u8> Graph<'a, 'c, 'b, 'd, ID> {
     }
 
     pub(crate) fn queue_bind(&self, index: usize) -> Option<(usize, &queue::Bind<'d, ID>)> {
-        let record = self.topology.bindings.queues.get(index)?;
+        let record = self.topology.bindings.queues.rows().get(index)?;
         Some((index + 1, record))
     }
 
     pub(crate) fn binding(&self, index: usize) -> Option<(usize, &exchange::Bind<'d>)> {
-        let record = self.topology.bindings.exchanges.get(index)?;
+        let record = self.topology.bindings.exchanges.rows().get(index)?;
         Some((index + 1, record))
     }
 
@@ -115,7 +118,8 @@ impl<'a, 'c, 'b, 'd, const ID: u8> Graph<'a, 'c, 'b, 'd, ID> {
         if name.is_empty() {
             return match &self.local.current {
                 queue::Current::Tracked(key) => {
-                    self.values.entry(key.into_parts().0.parts()).map(|_| *key)
+                    self.values.entry(key.into_parts().0.parts())?;
+                    Some(*key)
                 }
                 queue::Current::Named { name, .. } => {
                     self.topology.queues.key(self.values, name.name().into())

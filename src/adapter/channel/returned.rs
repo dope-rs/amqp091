@@ -5,7 +5,7 @@ pub struct Returned<'c, 'b: 'c, 'd: 'b> {
     lease: pending::Lease<'c, 'b, 'd, content::ReturnText>,
 }
 
-impl<'c, 'b: 'c, 'd: 'b> Returned<'c, 'b, 'd> {
+impl<'c, 'b, 'd> Returned<'c, 'b, 'd> {
     pub(crate) const fn from_lease(lease: pending::Lease<'c, 'b, 'd, content::ReturnText>) -> Self {
         Self { lease }
     }
@@ -31,12 +31,12 @@ impl<'c, 'b: 'c, 'd: 'b> Returned<'c, 'b, 'd> {
     }
 
     pub fn body(&self) -> content::Body<'_, 'b, 'd> {
-        self.lease.body()
+        content::Body::new(&self.lease)
     }
 
     /// Returns the retained content slot to its pool.
     pub fn release(self) {
-        self.lease.release();
+        drop(self);
     }
 }
 

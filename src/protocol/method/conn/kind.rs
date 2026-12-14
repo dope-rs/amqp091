@@ -13,6 +13,7 @@ pub(crate) enum Kind {
     CloseOk,
     Blocked,
     Unblocked,
+    UpdateOk,
 }
 
 impl Kind {
@@ -26,6 +27,7 @@ impl Kind {
             value if value == conn::CLOSE_OK.method() => Self::CloseOk,
             value if value == conn::BLOCKED.method() => Self::Blocked,
             value if value == conn::UNBLOCKED.method() => Self::Unblocked,
+            value if value == conn::UPDATE_OK.method() => Self::UpdateOk,
             _ => {
                 return Err(failure::Error::UnknownMethod {
                     class_id: class::CONNECTION.get(),

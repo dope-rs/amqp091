@@ -1,4 +1,4 @@
-use crate::service::content::delivery::Delivery;
+use crate::service::content::pending::Lease;
 use crate::state::channel::Freed;
 
 #[must_use]
@@ -7,7 +7,7 @@ pub(crate) enum Next<'c, 'b, 'd> {
     Pending,
     Closed,
     Delivery {
-        delivery: Delivery<'c, 'b, 'd>,
+        delivery: Lease<'c, 'b, 'd>,
         freed: Freed,
     },
 }

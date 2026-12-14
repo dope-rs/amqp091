@@ -1,4 +1,4 @@
-use crate::protocol::{class, method, wire};
+use crate::protocol::{class, method};
 
 pub(super) const SELECT: method::Id = method::Id::new(class::TX, 10);
 pub(super) const SELECT_OK: method::Id = method::Id::new(class::TX, 11);
@@ -13,16 +13,10 @@ impl method::Spec for Select {
     const ID: method::Id = SELECT;
 }
 
-impl method::Args for Select {
-    fn write_args<S: wire::Put>(&self, _: &mut S) {}
-}
+impl method::Encode for Select {}
 
 impl method::Request for Select {
     type Response = SelectOk;
-}
-
-impl<'d> method::Op<'d> for Select {
-    type Output<'b, Consumer> = ();
 }
 
 pub struct SelectOk;
@@ -35,25 +29,19 @@ impl method::Unit for SelectOk {
     const KIND: method::Kind = method::Kind::TxSelect;
 }
 
-pub struct Commit;
+pub(crate) struct Commit;
 
 impl method::Spec for Commit {
     const ID: method::Id = COMMIT;
 }
 
-impl method::Args for Commit {
-    fn write_args<S: wire::Put>(&self, _: &mut S) {}
-}
+impl method::Encode for Commit {}
 
 impl method::Request for Commit {
     type Response = CommitOk;
 }
 
-impl<'d> method::Op<'d> for Commit {
-    type Output<'b, Consumer> = ();
-}
-
-pub struct CommitOk;
+pub(crate) struct CommitOk;
 
 impl method::Spec for CommitOk {
     const ID: method::Id = COMMIT_OK;
@@ -63,25 +51,19 @@ impl method::Unit for CommitOk {
     const KIND: method::Kind = method::Kind::TxCommit;
 }
 
-pub struct Rollback;
+pub(crate) struct Rollback;
 
 impl method::Spec for Rollback {
     const ID: method::Id = ROLLBACK;
 }
 
-impl method::Args for Rollback {
-    fn write_args<S: wire::Put>(&self, _: &mut S) {}
-}
+impl method::Encode for Rollback {}
 
 impl method::Request for Rollback {
     type Response = RollbackOk;
 }
 
-impl<'d> method::Op<'d> for Rollback {
-    type Output<'b, Consumer> = ();
-}
-
-pub struct RollbackOk;
+pub(crate) struct RollbackOk;
 
 impl method::Spec for RollbackOk {
     const ID: method::Id = ROLLBACK_OK;

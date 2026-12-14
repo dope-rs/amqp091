@@ -1,29 +1,19 @@
-use dope_amqp091::adapter::{consumer, publish};
+use dope_amqp091::adapter::{
+    conn::Scope,
+    consumer::{self, Consumer},
+    publish,
+};
 use dope_amqp091::failure;
 use dope_amqp091::message::{ack, field};
-use dope_amqp091::protocol::method::basic;
+use dope_amqp091::protocol::method::{basic, pulls};
 use dope_amqp091::protocol::wire::text::short::{self, Resource};
-use dope_amqp091::protocol::{self};
-use dope_fiber::abi;
+use dope_fiber::task::Fiber;
 
-use crate::channel::consumer::Consumer;
-use crate::channel::{self};
-use crate::runtime::channel::{Bind, send};
-use crate::runtime::ready;
+use crate::channel::Channel;
 
-pub struct Basic<
-    'a,
-    'app,
-    'o: 'app,
-    'r: 'o,
-    'c: 'r,
-    'b: 'c,
-    'd: 'app + 'b,
-    B: ?Sized,
-    const ID: u8,
-    A = (),
-> {
-    inner: &'a channel::Channel<'app, 'o, 'r, 'c, 'b, 'd, B, ID, A>,
+#[derive(Clone, Copy)]
+pub struct Basic<C> {
+    pub(super) inner: C,
 }
 
 pub struct Consume<'a, M = ack::Manual> {
@@ -35,21 +25,15 @@ pub struct Consume<'a, M = ack::Manual> {
     pub arguments: &'a field::Table,
 }
 
-impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'a, 'app, 'd: 'app + 'b, B: ?Sized, const ID: u8, A>
-    Basic<'a, 'app, 'o, 'r, 'c, 'b, 'd, B, ID, A>
+impl<'a, 'app, 'o, 'r, 'c, 'b, 'd, B: ?Sized, const ID: u8, A>
+    Basic<&'a Channel<'app, 'o, 'r, 'c, 'b, 'd, B, ID, A>>
 where
-    A: channel::Scope<'d, ID>,
+    A: Scope<'d, ID>,
 {
-    pub(super) const fn new(
-        inner: &'a channel::Channel<'app, 'o, 'r, 'c, 'b, 'd, B, ID, A>,
-    ) -> Self {
-        Self { inner }
-    }
-
     pub fn qos(
         self,
         count: u16,
-    ) -> impl abi::Fiber<'d, Output = Result<(), failure::Runtime<'c, 'b, 'd, ID>>> + 'a {
+    ) -> impl Fiber<'d, Output = Result<(), failure::Runtime<'c, 'b, 'd, ID>>> + 'a {
         self.inner.call(basic::Qos {
             prefetch_size: 0,
             prefetch_count: count,
@@ -57,13 +41,14 @@ where
         })
     }
 
-    pub fn consume<'input, M>(
+    pub fn get<'input, M>(
         self,
-        req: Consume<'input, M>,
-    ) -> impl abi::Fiber<
+        queue: &'input str,
+        ack: M,
+    ) -> impl Fiber<
         'd,
         Output = Result<
-            Consumer<'app, 'o, 'r, 'c, 'b, 'd, B, ID, M>,
+            Option<consumer::Delivery<'o, 'r, 'c, 'b, 'd, ID, M, u32>>,
             failure::Runtime<'c, 'b, 'd, ID>,
         >,
     > + 'input
@@ -72,55 +57,45 @@ where
         M: consumer::Mode + 'input,
     {
         dope_fiber::fiber!('d => async move {
+            let queue = short::Short::resource(queue, Resource::Queue)?;
+            self.inner.call(pulls::Get { queue, ack }).await
+        })
+    }
+
+    pub fn consume<'input, M>(
+        self,
+        req: Consume<'input, M>,
+    ) -> impl Fiber<
+        'd,
+        Output = Result<Consumer<'o, 'r, 'c, 'b, 'd, ID, M>, failure::Runtime<'c, 'b, 'd, ID>>,
+    > + 'input
+    where
+        'a: 'input,
+        M: consumer::Mode + 'input,
+    {
+        dope_fiber::fiber!('d => async move {
             let queue = short::Short::resource(req.queue, Resource::Queue)?;
             let tag = short::Short::new(req.consumer_tag)?;
-            let (handle, ready, lease, registered): (
-                _,
-                _,
-                _,
-                protocol::Consumer<'b, 'd, _, M>,
-            ) = ready::Op::new(
-                self.inner.access.source(self.inner.handle),
-                Bind::new(
-                    self.inner.lease,
-                    basic::Consume {
-                        queue,
-                        consumer_tag: tag,
-                        no_local: req.no_local,
-                        ack: req.ack,
-                        exclusive: req.exclusive,
-                        arguments: req.arguments,
-                    },
-                ),
-            )
-            .await?;
-            let method = registered.method;
-            let registered_tag = method.consumer_tag;
-            Consumer::try_new(
-                handle,
-                ready,
-                lease,
-                registered.key,
-                registered_tag,
-            )
+            self.inner.call(basic::Consume {
+                queue,
+                consumer_tag: tag,
+                no_local: req.no_local,
+                ack: req.ack,
+                exclusive: req.exclusive,
+                arguments: req.arguments,
+            }).await
         })
     }
 
     pub fn publish<'exchange, 'key, 'properties, 'body>(
         self,
         req: publish::Request<'exchange, 'key, 'properties, 'body>,
-    ) -> impl abi::Fiber<'d, Output = Result<(), failure::Runtime<'c, 'b, 'd, ID>>>
+    ) -> impl Fiber<'d, Output = Result<(), failure::Runtime<'c, 'b, 'd, ID>>>
     + use<'exchange, 'key, 'properties, 'body, 'app, 'o, 'r, 'c, 'b, 'd, B, ID, A> {
-        ready::Op::new(
-            self.inner.access.source(self.inner.handle),
-            send::Send::<false, ID>::new(self.inner.lease, req),
-        )
-    }
-}
-
-impl<B: ?Sized, const ID: u8, A> Copy for Basic<'_, '_, '_, '_, '_, '_, '_, B, ID, A> {}
-impl<B: ?Sized, const ID: u8, A> Clone for Basic<'_, '_, '_, '_, '_, '_, '_, B, ID, A> {
-    fn clone(&self) -> Self {
-        *self
+        self.inner
+            .handle
+            .adapter()
+            .publish()
+            .send(self.inner.access, self.inner.lease, req)
     }
 }

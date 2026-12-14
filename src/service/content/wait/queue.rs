@@ -1,16 +1,13 @@
-use std::marker;
-
 use dope::core::driver;
 use dope::core::driver::route::KeyTag;
 use dope::manifold::client::conn;
 use dope::net::link::egress::lane;
 use o3::alloc;
-use o3::base::marker::ThreadBound;
-use o3::buffer::resident;
 use o3::depot::capacity;
 use o3::depot::queue::round;
-use o3::mem::credit;
+use o3::mem::{credit, quota};
 
+use crate::service::Budget;
 use crate::service::content::pending;
 use crate::service::content::wait::Blocked;
 use crate::service::content::wait::core::Store;
@@ -19,37 +16,30 @@ use crate::service::content::wait::wake::Wake;
 
 pub(in crate::service) struct Queue<'d, const ID: u8> {
     store: Store<'d>,
-    route: marker::PhantomData<(conn::Lane<'d, KeyTag<ID>>, ThreadBound)>,
+    budget: Budget<'d, ID>,
 }
 
 impl<'d, const ID: u8> Queue<'d, ID> {
     pub(in crate::service) fn try_new(
-        capacity: lane::LaneCount,
-        bytes: usize,
-        fragments: capacity::Count,
-        resident: resident::Budget<'d>,
+        capacity: lane::Capacity,
+        frags: capacity::Count,
+        budget: Budget<'d, ID>,
         owner: driver::Reference<'d>,
     ) -> Result<Self, alloc::Error> {
-        let store = Store::try_new(capacity, bytes, fragments, resident, owner)?;
-        Ok(Self {
-            store,
-            route: marker::PhantomData,
-        })
+        let store = Store::try_new(capacity, frags, budget.any(), owner)?;
+        Ok(Self { store, budget })
     }
 
-    pub(in crate::service::content) fn body(&self) -> &credit::Ledger {
+    pub(in crate::service::content) fn body(&self) -> &quota::Ledger {
         self.store.body()
     }
 
-    pub(in crate::service::content) fn body_exhausted(
-        &self,
-        error: credit::Error,
-    ) -> pending::Error {
-        self.store.body_exhausted(error)
+    pub(in crate::service::content) fn body_full(&self, error: credit::Error) -> pending::Error {
+        self.store.body_full(error)
     }
 
-    pub(in crate::service::content) fn resident(&self) -> resident::Budget<'d> {
-        self.store.resident()
+    pub(in crate::service::content) fn resident(&self) -> Budget<'d, ID> {
+        self.budget
     }
 
     pub(in crate::service::content) fn can_release(&self) -> bool {

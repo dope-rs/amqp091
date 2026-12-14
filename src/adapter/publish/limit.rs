@@ -1,9 +1,8 @@
 use std::num;
 
-use o3::base::cell::{local, region};
+use o3::base::cell::region;
 
 use crate::adapter::channel::route;
-use crate::adapter::core;
 use crate::failure::{self, wire};
 use crate::protocol::wire::frame;
 use crate::service;
@@ -13,14 +12,11 @@ pub(super) struct Limit(num::NonZero<u32>);
 
 impl Limit {
     pub(super) fn read<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>(
-        route: route::Route<'o, 'r, 'c, 'b, 'd, ID, core::Publish>,
-        access: local::Read<'_, region::Identity<'d>>,
+        route: route::Route<'o, 'r, 'c, 'b, 'd, ID>,
+        access: &region::Token<region::Identity<'d>>,
     ) -> Result<Self, failure::Runtime<'c, 'b, 'd, ID>> {
-        let tune = match route
-            .gate
-            .read(access, |state| state.connection.negotiated())
-        {
-            service::EpochAccess::Live(tune) => tune,
+        let tune = match route.gate.read(access) {
+            service::EpochAccess::Live(state) => state.connection.negotiated(),
             service::EpochAccess::Terminal(cause) => {
                 return Err(cause.branded());
             }

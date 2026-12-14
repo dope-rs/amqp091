@@ -1,24 +1,15 @@
+use dope_amqp091::adapter::conn::Scope;
 use dope_amqp091::failure;
 use dope_amqp091::message::field;
 use dope_amqp091::protocol::method::exchange;
 use dope_amqp091::protocol::wire::text::short;
-use dope_fiber::abi;
+use dope_fiber::task::Fiber;
 
-use crate::channel;
+use crate::channel::Channel;
 
-pub struct Exchange<
-    'a,
-    'app,
-    'o: 'app,
-    'r: 'o,
-    'c: 'r,
-    'b: 'c,
-    'd: 'app + 'b,
-    B: ?Sized,
-    const ID: u8,
-    A = (),
-> {
-    inner: &'a channel::Channel<'app, 'o, 'r, 'c, 'b, 'd, B, ID, A>,
+#[derive(Clone, Copy)]
+pub struct Exchange<C> {
+    pub(super) inner: C,
 }
 
 pub struct Declare<'a> {
@@ -30,31 +21,27 @@ pub struct Declare<'a> {
     pub arguments: &'a field::Table,
 }
 
-impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'a, 'app, 'd: 'app + 'b, B: ?Sized, const ID: u8, A>
-    Exchange<'a, 'app, 'o, 'r, 'c, 'b, 'd, B, ID, A>
-where
-    A: channel::Scope<'d, ID>,
-{
-    pub(super) const fn new(
-        inner: &'a channel::Channel<'app, 'o, 'r, 'c, 'b, 'd, B, ID, A>,
-    ) -> Self {
-        Self { inner }
-    }
+fn name(value: &str) -> Result<short::Name<'_>, failure::Error> {
+    short::Short::resource(value, short::Resource::Exchange)
+}
 
+impl<'a, 'c, 'b, 'd, B: ?Sized, const ID: u8, A>
+    Exchange<&'a Channel<'_, '_, '_, 'c, 'b, 'd, B, ID, A>>
+where
+    A: Scope<'d, ID>,
+{
     pub fn declare<'input>(
         self,
         options: Declare<'input>,
-    ) -> impl abi::Fiber<'d, Output = Result<(), failure::Runtime<'c, 'b, 'd, ID>>> + 'input
+    ) -> impl Fiber<'d, Output = Result<(), failure::Runtime<'c, 'b, 'd, ID>>> + 'input
     where
         'a: 'input,
     {
         dope_fiber::fiber!('d => async move {
-            let name = short::Short::resource(options.exchange, short::Resource::Exchange)?;
-            let kind = short::Short::new(options.kind)?;
             self.inner
                 .call(exchange::Declare {
-                    exchange: name,
-                    kind,
+                    exchange: name(options.exchange)?,
+                    kind: short::Short::new(options.kind)?,
                     durable: options.durable,
                     auto_delete: options.auto_delete,
                     internal: options.internal,
@@ -63,11 +50,67 @@ where
                 .await
         })
     }
-}
 
-impl<B: ?Sized, const ID: u8, A> Copy for Exchange<'_, '_, '_, '_, '_, '_, '_, B, ID, A> {}
-impl<B: ?Sized, const ID: u8, A> Clone for Exchange<'_, '_, '_, '_, '_, '_, '_, B, ID, A> {
-    fn clone(&self) -> Self {
-        *self
+    pub fn inspect(
+        self,
+        exchange: &'a str,
+    ) -> impl Fiber<'d, Output = Result<(), failure::Runtime<'c, 'b, 'd, ID>>> + 'a {
+        dope_fiber::fiber!('d => async move {
+            self.inner.call(exchange::Inspect {
+                exchange: name(exchange)?,
+                kind: short::Short::EMPTY,
+                durable: false,
+                auto_delete: false,
+                internal: false,
+                arguments: &field::Table::new(),
+            }).await
+        })
+    }
+
+    pub fn delete(
+        self,
+        exchange: &'a str,
+        unused: bool,
+    ) -> impl Fiber<'d, Output = Result<(), failure::Runtime<'c, 'b, 'd, ID>>> + 'a {
+        dope_fiber::fiber!('d => async move {
+            self.inner.call(exchange::Delete {
+                exchange: name(exchange)?,
+                if_unused: unused,
+            }).await
+        })
+    }
+
+    pub fn bind(
+        self,
+        dest: &'a str,
+        source: &'a str,
+        key: &'a str,
+        args: &'a field::Table,
+    ) -> impl Fiber<'d, Output = Result<(), failure::Runtime<'c, 'b, 'd, ID>>> + 'a {
+        dope_fiber::fiber!('d => async move {
+            self.inner.call(exchange::Bind {
+                destination: name(dest)?,
+                source: name(source)?,
+                routing_key: short::Short::new(key)?,
+                arguments: args,
+            }).await
+        })
+    }
+
+    pub fn unbind(
+        self,
+        dest: &'a str,
+        source: &'a str,
+        key: &'a str,
+        args: &'a field::Table,
+    ) -> impl Fiber<'d, Output = Result<(), failure::Runtime<'c, 'b, 'd, ID>>> + 'a {
+        dope_fiber::fiber!('d => async move {
+            self.inner.call(exchange::Unbind {
+                destination: name(dest)?,
+                source: name(source)?,
+                routing_key: short::Short::new(key)?,
+                arguments: args,
+            }).await
+        })
     }
 }

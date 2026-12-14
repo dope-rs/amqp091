@@ -1,19 +1,22 @@
 use dope::core::driver;
-use o3::alloc;
 
-use crate::failure::{self, wire};
+use o3::alloc;
+use o3::buffer::pool;
+use o3::depot::arena::linked;
+use o3::depot::queue::resident::fifo;
+use o3::mem;
+
 use crate::protocol::{method, topology};
-use crate::service::Waiters;
+use crate::service::{Waiters, content::pending};
 use crate::state::channel::methods::turn;
 use crate::state::{layout, limits};
 
-pub(crate) mod cancel;
+pub mod cancel;
 pub(crate) mod change;
 pub(crate) mod consumer;
 pub(crate) mod facets;
-pub(crate) mod inbound;
 pub(crate) mod methods;
-pub(crate) mod publish;
+pub mod publish;
 pub(crate) mod returns;
 
 use consumer::delivery;
@@ -43,6 +46,14 @@ impl Freed {
             (true, false) | (false, _) => Self::Available,
         };
         (value, freed)
+    }
+
+    fn drain<T, Tag>(full: bool, mut queue: linked::raw::Bound<'_, T, Tag>) -> Self {
+        let (mut next, freed) = Self::popped(full, queue.pop_front());
+        while next.is_some() {
+            next = queue.pop_front();
+        }
+        freed
     }
 
     pub(crate) const fn merge(self, other: Self) -> Self {
@@ -75,9 +86,14 @@ impl<'r, 'c, 'b, 'd> Stores<'r, 'c, 'b, 'd> {
     }
 }
 
+pub(crate) enum Reply {
+    Flow(bool),
+    Cancel(pool::Cursor),
+}
+
 pub(crate) struct Control {
     pub phase: Phase,
-    pub flow_reply: Option<bool>,
+    pub reply: Option<Reply>,
     flow_active: bool,
     confirms_enabled: bool,
 }
@@ -86,7 +102,7 @@ impl Control {
     fn new() -> Self {
         Self {
             phase: Phase::Closed,
-            flow_reply: None,
+            reply: None,
             flow_active: true,
             confirms_enabled: false,
         }
@@ -96,17 +112,9 @@ impl Control {
         self.flow_active
     }
 
-    pub(crate) fn try_flow(
-        &mut self,
-        active: bool,
-        publishing: bool,
-    ) -> Result<bool, failure::Error> {
-        if self.flow_reply.is_some() {
-            return Err(failure::Error::Capacity(wire::Capacity::Method));
-        }
-        self.flow_active = active;
-        self.flow_reply = publishing.then_some(active);
-        Ok(publishing)
+    pub(crate) fn begin_close(&mut self, waiters: &Waiters<'_>) {
+        self.phase = Phase::Closing;
+        waiters.wake_flow();
     }
 
     pub(crate) fn has_confirms(&self) -> bool {
@@ -133,13 +141,13 @@ struct Stable<'c, 'b, 'd, const ID: u8> {
 
 struct Epoch<'r, 'c, 'b, 'd> {
     control: Control,
-    inbound: inbound::Inbound<'r, 'c, 'b, 'd>,
-    returns: returns::Queue,
+    inbound: mem::raw::Storage<pending::Pending<'r, 'c, 'b, 'd>>,
+    returns: returns::Queue<'c>,
 }
 
-impl<'r, 'c, 'b, 'd, const ID: u8> Session<'r, 'c, 'b, 'd, ID> {
+impl<'c, 'd, const ID: u8> Session<'_, 'c, '_, 'd, ID> {
     pub(crate) fn try_new(
-        position: std::num::NonZero<u16>,
+        index: fifo::Compact<'c>,
         limits: limits::Limits,
         plan: consumer::Plan,
         driver: driver::Reference<'d>,
@@ -157,8 +165,8 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Session<'r, 'c, 'b, 'd, ID> {
             },
             epoch: Epoch {
                 control: Control::new(),
-                inbound: inbound::Inbound::default(),
-                returns: returns::Queue::new(position),
+                inbound: mem::raw::Storage::new(()),
+                returns: returns::Queue::new(index),
             },
             max_body: limits.resources.body,
         })
@@ -248,13 +256,8 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Session<'r, 'c, 'b, 'd, ID> {
                 }
                 phase => phase,
             },
-            inbound_idle: self.epoch.inbound.is_idle(),
+            inbound_idle: self.epoch.inbound.get().is_none(),
         }
-    }
-
-    pub(crate) fn begin_close(&mut self, waiters: &Waiters<'d>) {
-        self.epoch.control.phase = Phase::Closing;
-        waiters.wake_flow();
     }
 
     pub(crate) fn close_sent(&mut self, stores: Stores<'r, 'c, 'b, 'd>) {
@@ -273,7 +276,7 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Session<'r, 'c, 'b, 'd, ID> {
     ) -> Freed {
         match event {
             change::Event::Reopened => {
-                self.epoch.inbound.clear();
+                self.epoch.inbound = mem::raw::Storage::new(());
                 let freed = stores.returns.drain(&mut self.epoch.returns);
                 self.stable.confirm.retire_epoch();
                 self.stable.publishing.retire_epoch();
@@ -283,11 +286,13 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Session<'r, 'c, 'b, 'd, ID> {
             }
             event @ (change::Event::TransportEnded { .. } | change::Event::ChannelClosed) => {
                 self.epoch.control.phase = Phase::Closed;
+                self.epoch.control.reply = None;
                 self.stable.publishing.retire_epoch();
-                self.epoch.inbound.clear();
+                self.epoch.inbound = mem::raw::Storage::new(());
                 let freed = self
                     .stable
                     .consumers
+                    .registry
                     .drain(stores.deliveries)
                     .merge(stores.returns.drain(&mut self.epoch.returns));
                 if let change::Event::TransportEnded { cause } = event {

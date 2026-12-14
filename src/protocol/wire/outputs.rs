@@ -39,7 +39,7 @@ pub(crate) struct Fields<'a, L: schema::Layout, P = [schema::Offset; 0]> {
 }
 
 impl<'a, L: schema::Layout> Fields<'a, L> {
-    pub(in crate::protocol::wire) fn new(output: &'a mut Writer) -> Self {
+    pub(crate) fn new(output: &'a mut Writer) -> Self {
         Self {
             base: output.position(),
             output,
@@ -50,8 +50,8 @@ impl<'a, L: schema::Layout> Fields<'a, L> {
 }
 
 impl<L: schema::Layout> Fields<'_, L, L::Proof> {
-    pub(in crate::protocol::wire) fn finish(self) -> L::Proof {
-        self.proof
+    pub(crate) fn finish(self) -> Detached<L> {
+        Detached::new(self.base, self.output.position(), self.proof)
     }
 }
 

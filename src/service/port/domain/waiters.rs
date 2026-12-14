@@ -6,12 +6,14 @@ use dope::core::driver::{self};
 use o3::depot::queue::resident;
 
 use crate::failure;
+use crate::state::conn::Renewal;
 
 pub(crate) struct Waiters<'d> {
     state: fanout::Set<'d>,
     closed: fanout::Set<'d>,
     progress: fanout::Set<'d>,
     drain: cell::Cell<u8>,
+    pub(crate) renewal: Renewal,
 }
 
 impl<'d> Waiters<'d> {
@@ -24,13 +26,14 @@ impl<'d> Waiters<'d> {
             closed: fanout::Set::try_new(driver, limit)?,
             progress: fanout::Set::try_new(driver, limit)?,
             drain: cell::Cell::new(0),
+            renewal: Renewal::default(),
         })
     }
 
     pub(crate) fn watch_state<'a>(
         &'a self,
         slot: &mut fanout::Registration<'a, 'd>,
-        target: &wake::Waker<'d>,
+        target: &wake::Address<'d>,
     ) -> Result<(), failure::Error> {
         self.state
             .try_register(slot, target)
@@ -40,7 +43,7 @@ impl<'d> Waiters<'d> {
     pub(crate) fn watch_close<'a>(
         &'a self,
         slot: &mut fanout::Registration<'a, 'd>,
-        target: &wake::Waker<'d>,
+        target: &wake::Address<'d>,
     ) -> Result<(), failure::Error> {
         self.closed
             .try_register(slot, target)
@@ -50,7 +53,7 @@ impl<'d> Waiters<'d> {
     pub(crate) fn watch_flow<'a>(
         &'a self,
         slot: &mut fanout::Registration<'a, 'd>,
-        target: &wake::Waker<'d>,
+        target: &wake::Address<'d>,
     ) -> Result<(), failure::Error> {
         self.progress
             .try_register(slot, target)

@@ -1,30 +1,26 @@
-use std::num;
-
-use o3::depot::queue::resident::fifo;
+use std::{marker, num};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub(crate) struct Index<'c, const ID: u8>(fifo::Compact<'c>);
+pub(crate) struct Index<'c, const ID: u8>(
+    num::NonZero<u16>,
+    marker::PhantomData<fn(&'c ()) -> &'c ()>,
+);
 
 impl<'c, const ID: u8> Index<'c, ID> {
-    pub(super) fn try_new(index: fifo::Index<'c>) -> Result<Self, num::TryFromIntError> {
-        Ok(Self(index.try_into()?))
+    pub(super) const fn new(position: num::NonZero<u16>) -> Self {
+        Self(position, marker::PhantomData)
     }
 
     pub(crate) const fn offset(self) -> u16 {
-        self.0.get().get() - 1
+        self.0.get() - 1
     }
 
-    pub(super) const fn position(self) -> num::NonZero<u16> {
-        self.0.get()
-    }
-
-    pub(super) fn after(self, previous: Option<Self>) -> Option<Self> {
-        self.0.after(previous.map(|index| index.0)).map(Self)
-    }
-
-    pub(crate) fn lane(self) -> fifo::Index<'c> {
-        self.0.into_index()
+    pub(super) fn positions(
+        previous: Option<Self>,
+        slots: u16,
+    ) -> impl Iterator<Item = num::NonZero<u16>> {
+        let start = previous.map_or(0, |index| index.0.get());
+        (start..slots).map(|offset| num::NonZero::<u16>::MIN.saturating_add(offset))
     }
 }
 

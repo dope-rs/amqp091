@@ -1,13 +1,12 @@
-use std::num;
+use std::{array, num};
 
-use o3::alloc::BoxSliceExt as _;
-use o3::buffer::hold;
+use o3::alloc;
+use o3::buffer::{hold, write};
 
 use crate::failure::{self, wire};
 use crate::message::field;
 use crate::protocol::wire::text::{long, short};
 
-mod raw;
 mod tune;
 
 pub use tune::Tune;
@@ -24,13 +23,22 @@ pub struct Config {
 
 pub(crate) struct Auth {
     pub(crate) virtual_host: short::Buf,
+    /// Build the secret last so allocation failure cannot bypass Auth's drop.
     pub(crate) response: long::Buf,
     pub(crate) locale: short::Buf,
 }
 
 impl Auth {
     pub(crate) fn name(&self) -> short::Short<'_> {
-        short::literal!(short::Short::try_new("PLAIN"))
+        crate::short_literal!(short::Short::try_new("PLAIN"))
+    }
+}
+
+impl Drop for Auth {
+    fn drop(&mut self) {
+        for byte in self.response.as_mut_slice() {
+            write::Output::wipe(array::from_mut(byte));
+        }
     }
 }
 
@@ -354,10 +362,12 @@ impl Config {
             ("copyright", b"MIT"),
         ] {
             let value =
-                Box::<[u8]>::try_copy(value).map_err(|error| failure::Error::Exhausted {
-                    target: wire::Allocation::FieldTable,
-                    error,
-                })?;
+                alloc::Global
+                    .try_copy(value)
+                    .map_err(|error| failure::Error::Exhausted {
+                        target: wire::Allocation::FieldTable,
+                        error,
+                    })?;
             props.insert(key, field::Value::string(value.into_vec())?)?;
         }
         let mut caps = field::Table::new();
@@ -372,7 +382,6 @@ impl Config {
             auth: Auth {
                 virtual_host: short::Buf::new("/")?,
                 locale: short::Buf::new("en_US")?,
-                // Build the secret last so allocation failure cannot bypass Auth's drop.
                 response: long::Buf::try_plain(user.as_ref(), password.as_ref())?,
             },
             tune: Tune::default(),

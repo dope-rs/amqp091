@@ -23,19 +23,13 @@ pub(crate) enum Mismatch<'b, 'd> {
 }
 
 impl<'b, 'd> Mismatch<'b, 'd> {
-    pub(crate) fn try_error(
+    pub(crate) fn error(
         self,
-        actual: impl FnOnce() -> Result<resident::Short<'b, 'd>, failure::Error>,
-    ) -> Result<failure::Error<resident::Short<'b, 'd>>, failure::Error> {
+        actual: resident::Short<'b, 'd>,
+    ) -> failure::Error<resident::Short<'b, 'd>> {
         match self {
-            Self::Tag(expected) => Ok(failure::Error::ConsumerTag {
-                expected,
-                actual: actual()?,
-            }),
-            Self::Collision(error) => Ok(failure::Error::ConsumerCollision {
-                error,
-                tag: actual()?,
-            }),
+            Self::Tag(expected) => failure::Error::ConsumerTag { expected, actual },
+            Self::Collision(error) => failure::Error::ConsumerCollision { error, tag: actual },
         }
     }
 }

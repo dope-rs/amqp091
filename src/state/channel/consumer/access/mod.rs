@@ -1,4 +1,4 @@
-mod read;
-mod write;
+mod entries;
 
-pub(crate) use write::Fault;
+pub(crate) use entries::Fault;
+pub(super) use entries::{Fresh, Named};

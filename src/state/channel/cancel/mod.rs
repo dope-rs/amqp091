@@ -5,7 +5,7 @@ use publish::{confirms, streams};
 use crate::failure;
 use crate::state::channel::{self, consumer, methods, publish};
 
-pub(crate) mod lanes;
+pub mod lanes;
 
 pub(crate) enum Outcome {
     Reservation,
@@ -23,7 +23,7 @@ pub(crate) struct Access<'a, 'c, 'b, 'd, const ID: u8> {
     pub(super) publishing: &'a mut streams::Flight,
 }
 
-impl<'c, 'b, 'd, const ID: u8> Access<'_, 'c, 'b, 'd, ID> {
+impl<const ID: u8> Access<'_, '_, '_, '_, ID> {
     pub(crate) fn reap(&mut self, kind: lanes::Kind, id: num::NonZero<u64>) -> Option<Outcome> {
         match kind {
             lanes::Kind::Reservation => Some(Outcome::Reservation),
@@ -33,8 +33,16 @@ impl<'c, 'b, 'd, const ID: u8> Access<'_, 'c, 'b, 'd, ID> {
                 self.publishing.is_active(),
                 id,
             ))),
-            lanes::Kind::Consumer => self.consumers.cancel_key(id).map(Outcome::Consumer),
-            lanes::Kind::Confirm => self.confirm.reap(id).map(|()| Outcome::Confirm),
+            lanes::Kind::Consumer => self
+                .consumers
+                .registry
+                .rows()
+                .cancel_key(id)
+                .map(Outcome::Consumer),
+            lanes::Kind::Confirm => match self.confirm.reap(id) {
+                confirms::Reap::Stale => None,
+                confirms::Reap::Applied => Some(Outcome::Confirm),
+            },
             lanes::Kind::Publish => {
                 let key = streams::Key::new(id);
                 self.publishing.get(key)?.finish();

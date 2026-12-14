@@ -13,6 +13,9 @@ pub struct Policy {
 }
 
 impl Policy {
+    pub const CLIENT: Self = Self::new(1, 16, time::Duration::from_secs(30));
+    pub const PUBLISH: Self = Self::new(1, 16, time::Duration::from_secs(10));
+
     /// Uses the standard retry window with explicit capacities and test deadline.
     pub const fn new(conn: usize, waiters: usize, deadline: time::Duration) -> Self {
         Self {
@@ -25,11 +28,12 @@ impl Policy {
         }
     }
 
-    /// Replaces the reconnect backoff window.
-    pub(crate) const fn backoff(mut self, base: time::Duration, maximum: time::Duration) -> Self {
-        self.backoff_base = base;
-        self.backoff_maximum = maximum;
-        self
+    pub const fn recovery(waiters: usize) -> Self {
+        Self {
+            backoff_base: time::Duration::from_millis(10),
+            backoff_maximum: time::Duration::from_secs(1),
+            ..Self::new(1, waiters, time::Duration::from_secs(10))
+        }
     }
 
     /// Retires transports after the supplied maximum age.

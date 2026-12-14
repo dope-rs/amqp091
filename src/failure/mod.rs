@@ -4,7 +4,7 @@ mod exit;
 mod reason;
 pub(crate) mod recovery;
 mod runtime;
-pub(crate) mod terminal;
+pub mod terminal;
 pub mod wire;
 
 pub use cause::Cause;

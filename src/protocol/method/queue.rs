@@ -1,5 +1,4 @@
-use o3::buffer::hold::scope;
-use o3::buffer::{self};
+use o3::buffer::resident::Budget;
 
 use crate::failure;
 use crate::failure::wire::{Allocation, Fault};
@@ -52,10 +51,6 @@ impl method::Request for Declare<'_> {
     type Response = DeclareReply;
 }
 
-impl<'d> method::Op<'d> for Declare<'_> {
-    type Output<'b, Consumer> = DeclareOk<'b, 'd>;
-}
-
 pub struct Inspect<'a> {
     pub queue: short::Name<'a>,
     pub durable: bool,
@@ -84,10 +79,6 @@ impl method::Args for Inspect<'_> {
 
 impl method::Request for Inspect<'_> {
     type Response = DeclareReply;
-}
-
-impl<'d> method::Op<'d> for Inspect<'_> {
-    type Output<'b, Consumer> = DeclareOk<'b, 'd>;
 }
 
 fn write_declare<S>(
@@ -145,12 +136,11 @@ impl method::Spec for DeclareReply {
 
 impl method::Reply for DeclareReply {
     const KIND: method::Kind = method::Kind::QueueDeclare;
-    type Output<'b, 'd, Consumer> = DeclareOk<'b, 'd>;
-    type Value<'b, 'd, Consumer> = DeclareOk<'b, 'd>;
+    type Output<'c, 'b: 'c, 'd: 'b, Consumer> = DeclareOk<'b, 'd>;
 
-    fn project<'b, 'd, Consumer>(
-        reply: protocol::Response<'b, 'd, Consumer>,
-    ) -> Result<Self::Output<'b, 'd, Consumer>, failure::Error> {
+    fn project<'c, 'b: 'c, 'd: 'b, Consumer>(
+        reply: protocol::Response<'c, 'b, 'd, Consumer>,
+    ) -> Result<Self::Output<'c, 'b, 'd, Consumer>, failure::Error> {
         let actual = reply.kind();
         match reply {
             protocol::Response::QueueDeclareOk(ok) => Ok(ok),
@@ -163,9 +153,7 @@ impl method::Reply for DeclareReply {
 }
 
 impl<'input> View<'input> {
-    pub(crate) fn read<'d, R: buffer::Cursor + 'input>(
-        input: &scope::Deferred<'input, 'd, R>,
-    ) -> Result<Self, failure::Error> {
+    pub(crate) fn read(input: &'input [u8]) -> Result<Self, failure::Error> {
         let ((msgs, users), queue) =
             fields::Decoder::<Declaration>::hold(input, Declaration::QUEUE, |decoder| {
                 Ok((decoder.read::<u32>()?, decoder.read::<u32>()?))
@@ -194,11 +182,9 @@ impl<'input> View<'input> {
 
     pub(crate) fn try_name<'b, 'd>(
         &self,
-        budget: &buffer::resident::Budget<'d>,
+        budget: &Budget<'d>,
     ) -> Result<resident::Short<'b, 'd>, failure::Error> {
-        self.queue
-            .try_copy(Allocation::BrokerQueue, budget)
-            .map(Into::into)
+        resident::Exact::try_copy(self.queue, Allocation::BrokerQueue, budget).map(Into::into)
     }
 }
 
@@ -241,10 +227,6 @@ impl method::Record<Binding> for Bind<'_> {
 
 impl method::Request for Bind<'_> {
     type Response = BindOk;
-}
-
-impl<'d> method::Op<'d> for Bind<'_> {
-    type Output<'b, Consumer> = ();
 }
 
 pub struct BindOk;
@@ -295,10 +277,6 @@ impl method::Request for Unbind<'_> {
     type Response = UnbindOk;
 }
 
-impl<'d> method::Op<'d> for Unbind<'_> {
-    type Output<'b, Consumer> = ();
-}
-
 pub struct UnbindOk;
 
 impl method::Spec for UnbindOk {
@@ -329,10 +307,6 @@ impl method::Request for Purge<'_> {
     type Response = PurgeOk;
 }
 
-impl<'d> method::Op<'d> for Purge<'_> {
-    type Output<'b, Consumer> = PurgeOk;
-}
-
 pub struct PurgeOk {
     pub message_count: u32,
 }
@@ -343,12 +317,11 @@ impl method::Spec for PurgeOk {
 
 impl method::Reply for PurgeOk {
     const KIND: method::Kind = method::Kind::QueuePurge;
-    type Output<'b, 'd, Consumer> = Self;
-    type Value<'b, 'd, Consumer> = Self;
+    type Output<'c, 'b: 'c, 'd: 'b, Consumer> = Self;
 
-    fn project<'b, 'd, Consumer>(
-        reply: protocol::Response<'b, 'd, Consumer>,
-    ) -> Result<Self::Output<'b, 'd, Consumer>, failure::Error> {
+    fn project<'c, 'b: 'c, 'd: 'b, Consumer>(
+        reply: protocol::Response<'c, 'b, 'd, Consumer>,
+    ) -> Result<Self::Output<'c, 'b, 'd, Consumer>, failure::Error> {
         let actual = reply.kind();
         match reply {
             protocol::Response::QueuePurgeOk(ok) => Ok(ok),
@@ -402,10 +375,6 @@ impl method::Request for Delete<'_> {
     type Response = DeleteOk;
 }
 
-impl<'d> method::Op<'d> for Delete<'_> {
-    type Output<'b, Consumer> = DeleteOk;
-}
-
 pub struct DeleteOk {
     pub message_count: u32,
 }
@@ -416,12 +385,11 @@ impl method::Spec for DeleteOk {
 
 impl method::Reply for DeleteOk {
     const KIND: method::Kind = method::Kind::QueueDelete;
-    type Output<'b, 'd, Consumer> = Self;
-    type Value<'b, 'd, Consumer> = Self;
+    type Output<'c, 'b: 'c, 'd: 'b, Consumer> = Self;
 
-    fn project<'b, 'd, Consumer>(
-        reply: protocol::Response<'b, 'd, Consumer>,
-    ) -> Result<Self::Output<'b, 'd, Consumer>, failure::Error> {
+    fn project<'c, 'b: 'c, 'd: 'b, Consumer>(
+        reply: protocol::Response<'c, 'b, 'd, Consumer>,
+    ) -> Result<Self::Output<'c, 'b, 'd, Consumer>, failure::Error> {
         let actual = reply.kind();
         match reply {
             protocol::Response::QueueDeleteOk(ok) => Ok(ok),

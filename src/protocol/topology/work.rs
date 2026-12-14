@@ -2,34 +2,32 @@ use std::mem;
 
 use crate::failure;
 use crate::failure::wire;
+use crate::protocol::Mode;
 use crate::protocol::topology::records::{self, exchange, queue};
 use crate::protocol::topology::store::Release as _;
 use crate::protocol::topology::{self, store};
-use crate::protocol::wire::{bytes, schema::queues};
+use crate::protocol::wire::{Stored, schema::queues};
 
 pub(crate) enum Work<'c, 'b, 'd, const ID: u8> {
     Qos(records::Qos),
-    Confirm,
+    Select(Mode),
     ExchangeDeclare(
         exchange::Declare<'d>,
-        store::Binding<'c, store::Exchange<'d, ID>>,
+        store::Binding<'c, exchange::Declare<'d>>,
     ),
     ExchangeDelete(exchange::Delete<'d>),
-    ExchangeBind(exchange::Bind<'d>, store::Binding<'c, store::Link<'d, ID>>),
+    ExchangeBind(exchange::Bind<'d>, store::Binding<'c, exchange::Bind<'d>>),
     ExchangeUnbind(exchange::Bind<'d>),
     QueueDeclare(
-        bytes::Bytes<'d, queues::Declaration>,
+        Stored<'d, queues::Declaration, 1>,
         store::QueueHold<'c, 'b, 'd, ID>,
     ),
     QueueRedeclare {
         key: queue::Key<'d, ID>,
         update_current: bool,
     },
-    QueueBind(
-        queue::Bind<'d, ID>,
-        store::Binding<'c, store::QueueBinding<'d, ID>>,
-    ),
-    QueueUnbind(queue::Bind<'d, ID>),
+    QueueBind(queue::Bind<'d, ID>, store::Binding<'c, queue::Bind<'d, ID>>),
+    QueueUnbind(queue::Bind<'d, ID, true>),
     QueueDelete(queue::Delete<'d, ID>),
 }
 
@@ -55,7 +53,7 @@ impl<'c, 'b, 'd, const ID: u8> Work<'c, 'b, 'd, ID> {
             Self::QueueDeclare(_, plan) => drop(plan),
             Self::QueueBind(_, plan) => plan.release(target.topology),
             Self::Qos(_)
-            | Self::Confirm
+            | Self::Select(_)
             | Self::ExchangeDelete(_)
             | Self::ExchangeUnbind(_)
             | Self::QueueRedeclare { .. }
@@ -72,14 +70,14 @@ impl<'c, 'b, 'd, const ID: u8> Work<'c, 'b, 'd, ID> {
             Work::Qos(spec) => {
                 target.local.head.qos = Some(spec);
             }
-            Work::Confirm => {
-                target.local.head.confirms = true;
+            Work::Select(mode) => {
+                target.local.head.mode = Some(mode);
             }
             Work::ExchangeDeclare(spec, plan) => {
                 target
                     .topology
                     .exchanges
-                    .record(spec, plan)
+                    .upsert(plan, spec)
                     .map_err(|(spec, plan, error)| {
                         Failure::Capacity(Work::ExchangeDeclare(spec, plan), error)
                     })?;
@@ -88,15 +86,20 @@ impl<'c, 'b, 'd, const ID: u8> Work<'c, 'b, 'd, ID> {
                 target.forget_route(name.name());
             }
             Work::ExchangeBind(spec, plan) => {
-                target.topology.bindings.record_route(spec, plan).map_err(
-                    |(spec, plan, error)| Failure::Capacity(Work::ExchangeBind(spec, plan), error),
-                )?;
+                target
+                    .topology
+                    .bindings
+                    .exchanges
+                    .upsert(plan, spec)
+                    .map_err(|(spec, plan, error)| {
+                        Failure::Capacity(Work::ExchangeBind(spec, plan), error)
+                    })?;
             }
             Work::ExchangeUnbind(spec) => {
                 target.topology.bindings.remove_route(&spec);
             }
             Work::QueueDeclare(spec, plan) => {
-                target.declare(spec, plan, None);
+                queue::Declare::install(target, spec, plan, None);
             }
             Work::QueueRedeclare {
                 key,
@@ -117,7 +120,7 @@ impl<'c, 'b, 'd, const ID: u8> Work<'c, 'b, 'd, ID> {
                         },
                     ));
                 }
-                target.topology.bindings.record_queue(spec, plan).map_err(
+                target.topology.bindings.queues.upsert(plan, spec).map_err(
                     |(spec, plan, error)| Failure::Capacity(Work::QueueBind(spec, plan), error),
                 )?;
             }
@@ -134,7 +137,7 @@ impl<'c, 'b, 'd, const ID: u8> Work<'c, 'b, 'd, ID> {
 
 const _: () = {
     assert!(mem::size_of::<topology::Local<'static, 0>>() <= 20 * mem::size_of::<u64>());
-    assert!(mem::size_of::<topology::Table<'static, 'static, 0>>() == 32 * mem::size_of::<u64>());
+    assert!(mem::size_of::<topology::Table<'static, 'static, 0>>() == 19 * mem::size_of::<u64>());
     assert!(
         mem::size_of::<topology::State<'_, 'static, 'static, 'static, 0>>()
             == 3 * mem::size_of::<usize>()

@@ -1,22 +1,20 @@
 use client::session::ingress;
 use dope::core::driver::route::KeyTag;
-use dope::core::driver::schedule::ready;
 use dope::manifold::client::{self, conn};
-use hold::scope;
-use o3::buffer;
+use o3::buffer::resident::staging::reserve;
+use o3::buffer::storage::Shared;
 use o3::buffer::storage::provided::account;
 use o3::buffer::{hold, resident};
-use o3::mem::credit;
-use resident::copy;
+use o3::mem::quota;
 use wait::queue::Queue;
-use wait::{Attempt, Blocked, resource};
+use wait::resource;
 
 use crate::failure::{self, wire};
 use crate::message::field::view;
 use crate::message::property::{self, source};
+use crate::service::Ingress;
 use crate::state::channel;
 
-pub(crate) mod delivery;
 mod entry;
 pub(in crate::service) mod ops;
 pub(crate) mod payload;
@@ -35,22 +33,19 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Store<'r, 'c, 'b, 'd, ID> {
         self.routes
     }
 
-    pub(crate) fn budget(&self) -> &'b credit::Ledger {
+    pub(crate) fn budget(&self) -> &'b quota::Ledger {
         self.wait.body()
     }
 
-    pub(crate) fn ingress(&self) -> ingress::Plan<ingress::In<'d>> {
+    pub(crate) fn ingress(&self) -> Ingress<'d, ID> {
         ingress::Plan::external(
             ingress::Admit::new(self.wait.resident()),
             self.pool.owners(),
         )
     }
 
-    pub(in crate::service) fn retry_staging(
-        &self,
-        error: &resident::staging::reserve::Error,
-    ) -> Option<resource::Resource> {
-        use resident::{AllocError, staging::reserve};
+    pub(in crate::service) fn retry(&self, error: &reserve::Error) -> Option<resource::Resource> {
+        use resident::AllocError;
 
         match error {
             reserve::Error::Resident(AllocError::Budget(credit))
@@ -69,7 +64,8 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Store<'r, 'c, 'b, 'd, ID> {
     pub(crate) fn compact(
         &self,
         state: source::State<'_, 'd>,
-    ) -> Result<property::Properties<resident::Shared<'d>, view::TableSpan>, pending::Error> {
+    ) -> Result<property::Properties<Shared<resident::State<'d>>, view::TableSpan>, pending::Error>
+    {
         let source = match state {
             source::State::Empty(props) => return Ok(props),
             source::State::Resident(source) => source,
@@ -88,24 +84,6 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Store<'r, 'c, 'b, 'd, ID> {
             .map_err(|error| self.admission(wire::Allocation::Property, error))
     }
 
-    pub(crate) fn retain<'input, R: buffer::Cursor + hold::raw::Retain<'d> + 'input>(
-        &self,
-        source: scope::Bound<'input, 'd, R>,
-    ) -> Result<hold::Retained<'d>, pending::Error> {
-        let demand = source.ceiling();
-        let capacity = self.wait.resident().capacity();
-        if demand > capacity {
-            let error = wire::Capacity::InboundContent {
-                attempted: demand,
-                capacity,
-            };
-            return Err(pending::Error::Failure(failure::Error::Capacity(error)));
-        }
-        let retained = source.try_retain();
-        drop(source);
-        retained.map_err(|error| self.admission(wire::Allocation::Content, error))
-    }
-
     pub(crate) fn discard(&self, body: payload::Payload<'b, 'd>) {
         use wait::release::Release;
 
@@ -114,21 +92,6 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Store<'r, 'c, 'b, 'd, ID> {
         self.wait.released(Release::payload(release));
     }
 
-    pub(crate) const fn attempt(
-        &self,
-        conn: conn::Id<'d, KeyTag<ID>>,
-        target: ready::Target<'d>,
-    ) -> Attempt<'d, ID> {
-        Attempt::new(conn, target)
-    }
-
-    pub(crate) fn register(&self, blocked: Blocked<'d, ID>) -> Result<(), failure::Error> {
-        self.wait
-            .register(blocked)
-            .map_err(failure::Error::WaitRegister)
-    }
-
-    #[inline(always)]
     pub(crate) fn wake_route(
         &self,
         conn: conn::Id<'d, KeyTag<ID>>,
@@ -151,7 +114,6 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Store<'r, 'c, 'b, 'd, ID> {
         let retry = self.wait.can_release();
         match error {
             hold::Error::Resident(resident::AllocError::Budget(error))
-            | hold::Error::Copy(copy::Error::Budget(error))
             | hold::Error::Account(account::Cause::Budget(error))
                 if retry =>
             {

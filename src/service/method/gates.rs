@@ -1,42 +1,37 @@
-use std::mem;
-
 use crate::failure::{self, wire};
 use crate::protocol::method::{self, conn};
-use crate::state::channel::methods::MethodKey;
-use crate::state::conn::phase::Phase;
-use crate::state::{channel, channels};
+use crate::state::channel::Phase;
+use crate::state::channel::methods::{MethodKey, Methods};
+use crate::state::conn::phase;
 
-pub(in crate::service) struct Channel<'d, const ID: u8> {
-    lease: channels::Lease<'d, ID>,
-    published: u64,
-}
-
-pub(super) fn connection_phase(phase: Phase) -> wire::ConnPhase {
+pub(super) fn connection_phase(phase: phase::Phase) -> wire::ConnPhase {
     match phase {
-        Phase::NeedsHello => wire::ConnPhase::Hello,
-        Phase::Start => wire::ConnPhase::Start,
-        Phase::Tune => wire::ConnPhase::Tune,
-        Phase::Open => wire::ConnPhase::Open,
-        Phase::Ready => wire::ConnPhase::Ready,
+        phase::Phase::NeedsHello => wire::ConnPhase::Hello,
+        phase::Phase::Start => wire::ConnPhase::Start,
+        phase::Phase::Tune => wire::ConnPhase::Tune,
+        phase::Phase::Open => wire::ConnPhase::Open,
+        phase::Phase::Ready => wire::ConnPhase::Ready,
     }
 }
 
 pub(super) fn connection(
     kind: conn::Kind,
-    phase: Phase,
-    receipt: Phase,
+    phase: phase::Phase,
+    receipt: phase::Phase,
     closing: bool,
+    renewing: bool,
 ) -> Result<(), failure::Error> {
     let valid = match kind {
-        conn::Kind::Start => phase == Phase::Start,
-        conn::Kind::Secure | conn::Kind::Tune => phase == Phase::Tune,
-        conn::Kind::Open => phase == Phase::Open,
+        conn::Kind::Start => phase == phase::Phase::Start,
+        conn::Kind::Secure | conn::Kind::Tune => phase == phase::Phase::Tune,
+        conn::Kind::Open => phase == phase::Phase::Open,
         conn::Kind::Close => matches!(
             phase,
-            Phase::Start | Phase::Tune | Phase::Open | Phase::Ready
+            phase::Phase::Start | phase::Phase::Tune | phase::Phase::Open | phase::Phase::Ready
         ),
-        conn::Kind::CloseOk => phase == Phase::Ready && closing,
-        conn::Kind::Blocked | conn::Kind::Unblocked => phase == Phase::Ready,
+        conn::Kind::CloseOk => phase == phase::Phase::Ready && closing,
+        conn::Kind::UpdateOk => phase == phase::Phase::Ready && renewing,
+        conn::Kind::Blocked | conn::Kind::Unblocked => phase == phase::Phase::Ready,
     };
     if valid
         && (!matches!(
@@ -56,6 +51,7 @@ pub(super) fn connection(
         conn::Kind::CloseOk => wire::ConnMethod::CloseOk,
         conn::Kind::Blocked => wire::ConnMethod::Blocked,
         conn::Kind::Unblocked => wire::ConnMethod::Unblocked,
+        conn::Kind::UpdateOk => wire::ConnMethod::UpdateOk,
     };
     Err(failure::Error::Protocol(wire::Fault::ConnMethod {
         method,
@@ -64,120 +60,55 @@ pub(super) fn connection(
     }))
 }
 
-impl<'d, const ID: u8> Channel<'d, ID> {
-    fn fault(
-        kind: method::Kind,
-        phase: channel::Phase,
-        lease: channels::Lease<'d, ID>,
-    ) -> failure::Error {
-        let phase = match phase {
-            channel::Phase::Closed => wire::ChanPhase::Closed,
-            channel::Phase::Opening => wire::ChanPhase::Opening,
-            channel::Phase::Open => wire::ChanPhase::Open,
-            channel::Phase::Closing => wire::ChanPhase::Closing,
-        };
-        failure::Error::Protocol(wire::Fault::ChanMethod {
-            channel: lease.id(),
-            method: kind,
-            phase,
-        })
+fn fault(kind: method::Kind, phase: Phase, channel: u16) -> failure::Error {
+    let phase = match phase {
+        Phase::Closed => wire::ChanPhase::Closed,
+        Phase::Opening => wire::ChanPhase::Opening,
+        Phase::Open => wire::ChanPhase::Open,
+        Phase::Closing => wire::ChanPhase::Closing,
+    };
+    failure::Error::Protocol(wire::Fault::ChanMethod {
+        channel,
+        method: kind,
+        phase,
+    })
+}
+
+pub(super) struct Gate<'a, 'c, 'b, 'd, const ID: u8> {
+    pub(super) kind: method::Kind,
+    pub(super) phase: Phase,
+    pub(super) pending: Option<(MethodKey, method::Kind)>,
+    pub(super) methods: &'a Methods<'c, 'b, 'd, ID>,
+    pub(super) channel: u16,
+}
+
+impl<const ID: u8> Gate<'_, '_, '_, '_, ID> {
+    pub(super) fn require(&self, valid: bool) -> Result<(), failure::Error> {
+        if valid {
+            Ok(())
+        } else {
+            Err(fault(self.kind, self.phase, self.channel))
+        }
     }
 
-    pub(super) fn check(
-        kind: method::Kind,
-        phase: channel::Phase,
-        pending: Option<(MethodKey, method::Kind)>,
-        current: Option<MethodKey>,
-        lease: channels::Lease<'d, ID>,
-        published: u64,
-    ) -> Result<Self, failure::Error> {
-        let admitted = Self { lease, published };
-        match kind {
-            method::Kind::Open => {
-                if phase != channel::Phase::Opening {
-                    return Err(Self::fault(kind, phase, lease));
-                }
-            }
-            method::Kind::CloseOk => {
-                if phase != channel::Phase::Closing {
-                    return Err(Self::fault(kind, phase, lease));
-                }
-            }
-            method::Kind::Close => {
-                return if matches!(
-                    phase,
-                    channel::Phase::Opening | channel::Phase::Open | channel::Phase::Closing
-                ) {
-                    Ok(admitted)
-                } else {
-                    Err(Self::fault(kind, phase, lease))
-                };
-            }
-            method::Kind::Flow
-            | method::Kind::Cancel
-            | method::Kind::Return
-            | method::Kind::Deliver
-            | method::Kind::Ack
-            | method::Kind::Nack => {
-                return if phase == channel::Phase::Open {
-                    Ok(admitted)
-                } else {
-                    Err(Self::fault(kind, phase, lease))
-                };
-            }
-            method::Kind::FlowOk | method::Kind::Get | method::Kind::GetEmpty => {
-                return Err(failure::Error::Protocol(wire::Fault::ChanResponse {
-                    channel: lease.id(),
-                    expected: None,
-                    actual: kind,
-                }));
-            }
-            method::Kind::ExchangeDeclare
-            | method::Kind::ExchangeDelete
-            | method::Kind::ExchangeBind
-            | method::Kind::ExchangeUnbind
-            | method::Kind::QueueDeclare
-            | method::Kind::QueueBind
-            | method::Kind::QueueUnbind
-            | method::Kind::QueuePurge
-            | method::Kind::QueueDelete
-            | method::Kind::Qos
-            | method::Kind::Consume
-            | method::Kind::CancelOk
-            | method::Kind::Recover
-            | method::Kind::Confirm
-            | method::Kind::TxSelect
-            | method::Kind::TxCommit
-            | method::Kind::TxRollback => {
-                if !matches!(phase, channel::Phase::Open | channel::Phase::Closing) {
-                    return Err(Self::fault(kind, phase, lease));
-                }
-            }
-        }
-        match pending {
-            Some((owner, expected)) if expected == kind => {
+    pub(super) fn reply(&self, valid: bool) -> Result<(), failure::Error> {
+        self.require(valid)?;
+        match self.pending {
+            Some((owner, expected)) if self.kind.is_reply(expected) => {
+                let (current, _) = self.methods.sent().unzip();
                 if current != Some(owner) {
                     return Err(failure::Error::Protocol(wire::Fault::MethodOrder {
                         expected: owner.into(),
                         actual: current.map(Into::into),
                     }));
                 }
-                Ok(admitted)
+                Ok(())
             }
             expected => Err(failure::Error::Protocol(wire::Fault::ChanResponse {
-                channel: lease.id(),
-                expected: expected.map(|(_, kind)| kind),
-                actual: kind,
+                channel: self.channel,
+                expected: expected.unzip().1,
+                actual: self.kind,
             })),
         }
     }
-
-    pub(super) fn into_parts(self) -> (channels::Lease<'d, ID>, u64) {
-        (self.lease, self.published)
-    }
 }
-
-const _: () = assert!(
-    mem::size_of::<Channel<'static, 0>>()
-        == mem::size_of::<channels::Lease<'static, 0>>() + mem::size_of::<u64>()
-);

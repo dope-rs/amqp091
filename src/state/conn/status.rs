@@ -1,10 +1,10 @@
 use std::mem;
 
 use dope::manifold::client::close;
-use dope::manifold::client::open as opening;
+use dope::manifold::client::conn::open;
 
+use crate::RouteId;
 use crate::failure::{self, terminal, wire};
-use crate::state::epoch;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Input {
@@ -64,23 +64,23 @@ pub(crate) enum CloseResult<'a, 'c, 'b, 'd, const ID: u8> {
 pub(crate) enum Status<'c, 'b, 'd, const ID: u8> {
     AwaitingTransport,
     AdmissionRejected,
-    OpeningFailed(opening::Exhaustion),
-    Handshaking(epoch::Id<'d, ID>, terminal::Reservation<'c, 'b, 'd>),
-    Open(epoch::Id<'d, ID>, terminal::Reservation<'c, 'b, 'd>),
-    Ready(epoch::Id<'d, ID>, terminal::Reservation<'c, 'b, 'd>),
-    Reconnecting(epoch::Id<'d, ID>, terminal::State<'c, 'b, 'd, ID>),
-    Closing(epoch::Id<'d, ID>, terminal::Lease<'c, 'b, 'd>, CloseKind),
+    OpeningFailed(open::Exhaustion),
+    Handshaking(RouteId<'d, ID>, terminal::Reservation<'c, 'b, 'd>),
+    Open(RouteId<'d, ID>, terminal::Reservation<'c, 'b, 'd>),
+    Ready(RouteId<'d, ID>, terminal::Reservation<'c, 'b, 'd>),
+    Reconnecting(RouteId<'d, ID>, terminal::State<'c, 'b, 'd, ID>),
+    Closing(RouteId<'d, ID>, terminal::Lease<'c, 'b, 'd>, CloseKind),
     Closed(
-        epoch::Id<'d, ID>,
+        RouteId<'d, ID>,
         terminal::State<'c, 'b, 'd, ID>,
         CloseKind,
         CloseOutcome,
     ),
-    Failed(epoch::Id<'d, ID>, terminal::State<'c, 'b, 'd, ID>),
+    Failed(RouteId<'d, ID>, terminal::State<'c, 'b, 'd, ID>),
 }
 
 impl<'c, 'b, 'd, const ID: u8> Status<'c, 'b, 'd, ID> {
-    pub(crate) fn source(&self) -> Option<epoch::Id<'d, ID>> {
+    pub(crate) fn source(&self) -> Option<RouteId<'d, ID>> {
         match self {
             Self::Handshaking(source, _)
             | Self::Open(source, _)
@@ -93,14 +93,14 @@ impl<'c, 'b, 'd, const ID: u8> Status<'c, 'b, 'd, ID> {
         }
     }
 
-    pub(crate) fn ready(&self) -> Option<epoch::Id<'d, ID>> {
+    pub(crate) fn ready(&self) -> Option<RouteId<'d, ID>> {
         match self {
             Self::Ready(target, _) => Some(*target),
             _ => None,
         }
     }
 
-    pub(crate) fn epoch(&self) -> Option<epoch::Id<'d, ID>> {
+    pub(crate) fn epoch(&self) -> Option<RouteId<'d, ID>> {
         match self {
             Self::Open(target, _) | Self::Ready(target, _) => Some(*target),
             _ => None,
@@ -136,10 +136,7 @@ impl<'c, 'b, 'd, const ID: u8> Status<'c, 'b, 'd, ID> {
         }
     }
 
-    pub(crate) fn terminal(
-        &self,
-        target: epoch::Id<'d, ID>,
-    ) -> Option<&terminal::Lease<'c, 'b, 'd>> {
+    pub(crate) fn terminal(&self, target: RouteId<'d, ID>) -> Option<&terminal::Lease<'c, 'b, 'd>> {
         match self {
             Self::Closing(current, cause, _) if *current == target => Some(cause),
             Self::Reconnecting(current, cause)
@@ -166,7 +163,7 @@ impl<'c, 'b, 'd, const ID: u8> Status<'c, 'b, 'd, ID> {
         matches!(self, Self::Closing(_, _, _))
     }
 
-    pub(crate) fn can_accept(&self, source: epoch::Id<'d, ID>, input: Input) -> bool {
+    pub(crate) fn can_accept(&self, source: RouteId<'d, ID>, input: Input) -> bool {
         let current = match (self, input) {
             (
                 Self::Handshaking(current, _)
@@ -181,10 +178,7 @@ impl<'c, 'b, 'd, const ID: u8> Status<'c, 'b, 'd, ID> {
         *current == source
     }
 
-    pub(crate) fn close_result(
-        &self,
-        target: epoch::Id<'d, ID>,
-    ) -> CloseResult<'_, 'c, 'b, 'd, ID> {
+    pub(crate) fn close_result(&self, target: RouteId<'d, ID>) -> CloseResult<'_, 'c, 'b, 'd, ID> {
         match self {
             Self::Closing(current, _, CloseKind::Graceful) if *current == target => {
                 CloseResult::Pending
@@ -206,7 +200,7 @@ impl<'c, 'b, 'd, const ID: u8> Status<'c, 'b, 'd, ID> {
         }
     }
 
-    pub(crate) fn retirement(&self, target: epoch::Id<'d, ID>) -> Retirement {
+    pub(crate) fn retirement(&self, target: RouteId<'d, ID>) -> Retirement {
         match self {
             Self::Handshaking(current, _)
             | Self::Open(current, _)

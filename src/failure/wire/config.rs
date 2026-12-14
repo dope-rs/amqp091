@@ -2,7 +2,7 @@ use std::{mem, num};
 
 use dope::manifold::client::port::error;
 use o3::buffer::pool;
-use o3::depot::{capacity, map};
+use o3::depot::capacity;
 
 use crate::failure::wire::{Layout, Limit, Route};
 
@@ -27,7 +27,7 @@ pub enum Config {
         channels: usize,
     },
     ConsumerHash {
-        error: map::Capacity,
+        error: capacity::Error,
     },
     CancellationConsumer {
         methods: u32,

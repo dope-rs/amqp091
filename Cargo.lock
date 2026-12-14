@@ -3,10 +3,41 @@
 version = 4
 
 [[package]]
-name = "dope"
-version = "0.75.0"
+name = "anstyle"
+version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f1ecb599a9768d8336dce39e6b9d0ae3ca7c6644beca790e805a4f6e746fe6a"
+checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
+
+[[package]]
+name = "clap"
+version = "4.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
+dependencies = [
+ "clap_builder",
+]
+
+[[package]]
+name = "clap_builder"
+version = "4.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
+dependencies = [
+ "anstyle",
+ "clap_lex",
+]
+
+[[package]]
+name = "clap_lex"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
+
+[[package]]
+name = "dope"
+version = "0.80.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee4dfb31fbb0fd819853ae8eb90ce853f5c22a51bdae46da5a28a57a558e74f7"
 dependencies = [
  "dope-core",
  "dope-gen",
@@ -17,16 +48,18 @@ dependencies = [
 
 [[package]]
 name = "dope-amqp091"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "dope",
+ "dope-fiber",
  "dope-test",
  "o3",
+ "pin-project",
 ]
 
 [[package]]
 name = "dope-amqp091-fiber"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "dope",
  "dope-amqp091",
@@ -38,9 +71,9 @@ dependencies = [
 
 [[package]]
 name = "dope-core"
-version = "0.75.0"
+version = "0.80.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c921777c392304f6b008bea1ba5a588c44d3255b6a19aa298881d2d4d64b5ef0"
+checksum = "850a74bbab47cabc816139a66ac1c14c9a2252c6302ec62c6a43285936766c80"
 dependencies = [
  "dope-gen",
  "dope-kqueue",
@@ -52,32 +85,43 @@ dependencies = [
 
 [[package]]
 name = "dope-fiber"
-version = "0.75.0"
+version = "0.80.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4026b4dcb13fe4df0702939508bb78aea0aaf8b0a92688e4def6d8273fea9b6f"
+checksum = "01dd0069edb55acdb09fd09066bec2b8c313fd8e686c150ec32e1feeccdde817"
 dependencies = [
  "dope",
- "dope-gen",
+ "dope-fiber-gen",
  "o3",
  "pin-project",
 ]
 
 [[package]]
-name = "dope-gen"
-version = "0.75.0"
+name = "dope-fiber-gen"
+version = "0.80.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "644575f44d08b8ae692b75cbfbac82fbae1235b55d7f60046ae339acefa2854c"
+checksum = "11cbda40e6df0665077c3b90c38873286e0add1c624117d6c1b75b544c0d05eb"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn",
+]
+
+[[package]]
+name = "dope-gen"
+version = "0.80.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5bdc07d2bead7233f553a8e534995421b5cc0dc827c21d4956f2c7d1ab28c71f"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]
 name = "dope-kqueue"
-version = "0.75.0"
+version = "0.80.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea7d996729061c52b8c7660e429fe02e637f986bb9e2f045766c87f20e874ac2"
+checksum = "9c94eae1f86cd831fcc2f3151c78d5cd869bfd09a0dc7c085885dfdb5c9b5c9b"
 dependencies = [
  "dope-sys",
  "libc",
@@ -86,9 +130,9 @@ dependencies = [
 
 [[package]]
 name = "dope-manifold"
-version = "0.75.0"
+version = "0.80.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7348bcd725e5f1f9d4231ab6e9839b2a17a70005a6a0a6a49be5e328acedacd"
+checksum = "ae3bfa1d4ab3a656f3eb431fe8b1bfaffffbed2ede24c87f177ff135bc9ff6f6"
 dependencies = [
  "dope-core",
  "dope-gen",
@@ -100,9 +144,9 @@ dependencies = [
 
 [[package]]
 name = "dope-net"
-version = "0.75.0"
+version = "0.80.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3e68cdd838b212ba125de7f7feaa2b4c3f2000fcdd9dadd18ed7b1acacea3e2"
+checksum = "0117a6383a15112f335905680eb1813f478e391c95db8431ed4979e323f85c8d"
 dependencies = [
  "dope-core",
  "o3",
@@ -110,9 +154,9 @@ dependencies = [
 
 [[package]]
 name = "dope-runtime"
-version = "0.75.0"
+version = "0.80.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f8fad1e056eaeb1502f9078c2f3e0c96f8186f99d6e1bfe87fff8889f9216fd"
+checksum = "167f449d5a8b7a65713cbcd0bfe14c19206ab91c5ffcc9fcd9c660b09885b362"
 dependencies = [
  "dope-core",
  "o3",
@@ -121,9 +165,9 @@ dependencies = [
 
 [[package]]
 name = "dope-sys"
-version = "0.75.0"
+version = "0.80.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7ba94436137ec3f819dcc0514b46e42ec82c3de85587772d0169c96c9451731"
+checksum = "2c9cea7570796a141bee4d97b546e9fbb9c821a5f0d5398871c942882d664f9b"
 dependencies = [
  "libc",
  "o3",
@@ -131,25 +175,27 @@ dependencies = [
 
 [[package]]
 name = "dope-test"
-version = "0.75.0"
+version = "0.80.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df76696d823c4093f2e42420971c5ba25716e08e501be20f265c7284fc3417b1"
+checksum = "2e0821cb7e995a61eb5df46b9746b2c9b04c74a90f3fd0b810cc485dbff6ea0d"
 dependencies = [
+ "clap",
  "dope-core",
- "dope-fiber",
  "dope-runtime",
  "libc",
  "o3",
+ "pin-project",
 ]
 
 [[package]]
 name = "dope-uring"
-version = "0.75.0"
+version = "0.80.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2fba978ff5a95126deda8768110b95157c42d000c390847e138702849b27c63e"
+checksum = "11ec5752393d0c00d62158fd7ab3aa14a968892d2bdf6f71b5e37ab854dd7392"
 dependencies = [
  "dope-sys",
  "libc",
+ "linux-raw-sys",
  "o3",
 ]
 
@@ -160,29 +206,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
-name = "o3"
-version = "0.60.0"
+name = "linux-raw-sys"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb5a86549e2b2ffd45c36ee7d4251811e909a23c6095db4e69ad308f386ad00b"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
+name = "o3"
+version = "0.65.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ddd99dc01e2cd8a7ae200582e12732138d6457671b57cbc899f069a414f48a18"
 
 [[package]]
 name = "pin-project"
-version = "1.1.13"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2466b2336ed02bcdca6b294417127b90ec92038d1d5c4fbeac971a922e0e0924"
+checksum = "a6c2123f4708bbd422630a6dae7c03f678b1ce1f1c99e4c4b3beac69c8174cc9"
 dependencies = [
  "pin-project-internal",
 ]
 
 [[package]]
 name = "pin-project-internal"
-version = "1.1.13"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c96395f0a926bc13b1c17622aaddda1ecb55d49c8f1bf9777e4d877800a43f8b"
+checksum = "358938fd6df944c1e44bb328b60fb275f13c804aac47ba26a1165d45a3f87756"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn",
 ]
 
 [[package]]
@@ -205,20 +257,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "2.0.119"
+version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
-dependencies = [
- "proc-macro2",
- "quote",
- "unicode-ident",
-]
-
-[[package]]
-name = "syn"
-version = "3.0.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d78c8dee4c7bf0e14673097256fed6142ce9d3b85a408189d07482442145823b"
+checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
 dependencies = [
  "proc-macro2",
  "quote",

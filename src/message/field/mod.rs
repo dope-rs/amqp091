@@ -4,32 +4,14 @@ pub use value::Value;
 use std::num;
 
 use crate::failure;
-use crate::failure::wire::field::Fault;
-use crate::failure::wire::{self, Encode, Encoding};
-use crate::protocol::wire::reader;
+use crate::failure::wire::{Encode, Encoding};
 
 mod table;
+mod tag;
 mod value;
 pub mod view;
 
 const MAX_DEPTH: usize = 64;
-
-#[inline]
-pub(in crate::message) fn try_short<'a>(
-    reader: &mut reader::Reader<'a>,
-    offset: usize,
-) -> Result<&'a str, failure::Error> {
-    let value = reader
-        .short()
-        .map_err(|error| failure::Error::Field(Fault::Read(reader::Fault { offset, error })))?;
-    if let Some(at) = value.bytes().position(|byte| byte == 0) {
-        return Err(failure::Error::Protocol(wire::Fault::TextNul {
-            kind: Encoding::Short,
-            offset: offset + 1 + at,
-        }));
-    }
-    Ok(value)
-}
 
 fn sum(
     kind: Encoding,

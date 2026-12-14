@@ -1,24 +1,16 @@
+use dope_amqp091::adapter::conn::Scope;
+use dope_amqp091::adapter::consumer::Inspected;
 use dope_amqp091::failure;
 use dope_amqp091::message::field;
 use dope_amqp091::protocol::method::queue;
 use dope_amqp091::protocol::wire::text::{resident, short};
-use dope_fiber::abi;
+use dope_fiber::task::Fiber;
 
-use crate::channel;
+use crate::channel::Channel;
 
-pub struct Queue<
-    'a,
-    'app,
-    'o: 'app,
-    'r: 'o,
-    'c: 'r,
-    'b: 'c,
-    'd: 'app + 'b,
-    B: ?Sized,
-    const ID: u8,
-    A = (),
-> {
-    inner: &'a channel::Channel<'app, 'o, 'r, 'c, 'b, 'd, B, ID, A>,
+#[derive(Clone, Copy)]
+pub struct Queue<C> {
+    pub(super) inner: C,
 }
 
 pub struct Declare<'a> {
@@ -52,21 +44,15 @@ pub struct Deleted {
     pub message_count: u32,
 }
 
-impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'a, 'app, 'd: 'app + 'b, B: ?Sized, const ID: u8, A>
-    Queue<'a, 'app, 'o, 'r, 'c, 'b, 'd, B, ID, A>
+impl<'a, 'o, 'r, 'c, 'b, 'd, B: ?Sized, const ID: u8, A>
+    Queue<&'a Channel<'_, 'o, 'r, 'c, 'b, 'd, B, ID, A>>
 where
-    A: channel::Scope<'d, ID>,
+    A: Scope<'d, ID>,
 {
-    pub(super) const fn new(
-        inner: &'a channel::Channel<'app, 'o, 'r, 'c, 'b, 'd, B, ID, A>,
-    ) -> Self {
-        Self { inner }
-    }
-
     pub fn declare<'input>(
         self,
         options: Declare<'input>,
-    ) -> impl abi::Fiber<'d, Output = Result<Declared<'b, 'd>, failure::Runtime<'c, 'b, 'd, ID>>> + 'input
+    ) -> impl Fiber<'d, Output = Result<Declared<'b, 'd>, failure::Runtime<'c, 'b, 'd, ID>>> + 'input
     where
         'a: 'input,
     {
@@ -92,7 +78,10 @@ where
     pub fn inspect<'input>(
         self,
         options: Inspect<'input>,
-    ) -> impl abi::Fiber<'d, Output = Result<Declared<'b, 'd>, failure::Runtime<'c, 'b, 'd, ID>>> + 'input
+    ) -> impl Fiber<
+        'd,
+        Output = Result<Inspected<'o, 'r, 'c, 'b, 'd, ID>, failure::Runtime<'c, 'b, 'd, ID>>,
+    > + 'input
     where
         'a: 'input,
     {
@@ -107,11 +96,13 @@ where
                     arguments: options.arguments,
                 })
                 .await?;
-            Ok(Declared {
-                queue: method.queue,
-                message_count: method.message_count,
-                consumer_count: method.consumer_count,
-            })
+            if !options.queue.is_empty() && method.queue.as_ref() != options.queue {
+                return Err(failure::Error::QueueName {
+                    expected: short::Buf::new(options.queue)?,
+                    actual: short::Buf::new(method.queue.as_ref())?,
+                }.into());
+            }
+            Ok(method)
         })
     }
 
@@ -121,7 +112,7 @@ where
         exchange: &'input str,
         key: &'input str,
         args: &'input field::Table,
-    ) -> impl abi::Fiber<'d, Output = Result<(), failure::Runtime<'c, 'b, 'd, ID>>> + 'input
+    ) -> impl Fiber<'d, Output = Result<(), failure::Runtime<'c, 'b, 'd, ID>>> + 'input
     where
         'a: 'input,
     {
@@ -146,7 +137,7 @@ where
         exchange: &'a str,
         key: &'a str,
         args: &'a field::Table,
-    ) -> impl abi::Fiber<'d, Output = Result<(), failure::Runtime<'c, 'b, 'd, ID>>> + 'a {
+    ) -> impl Fiber<'d, Output = Result<(), failure::Runtime<'c, 'b, 'd, ID>>> + 'a {
         dope_fiber::fiber!('d => async move {
             let name = short::Short::resource(name, short::Resource::Queue)?;
             let exchange = short::Short::resource(exchange, short::Resource::Exchange)?;
@@ -165,7 +156,7 @@ where
     pub fn purge<'input>(
         self,
         name: &'input str,
-    ) -> impl abi::Fiber<'d, Output = Result<Purged, failure::Runtime<'c, 'b, 'd, ID>>> + 'input
+    ) -> impl Fiber<'d, Output = Result<Purged, failure::Runtime<'c, 'b, 'd, ID>>> + 'input
     where
         'a: 'input,
     {
@@ -186,7 +177,7 @@ where
         name: &'input str,
         unused: bool,
         empty: bool,
-    ) -> impl abi::Fiber<'d, Output = Result<Deleted, failure::Runtime<'c, 'b, 'd, ID>>> + 'input
+    ) -> impl Fiber<'d, Output = Result<Deleted, failure::Runtime<'c, 'b, 'd, ID>>> + 'input
     where
         'a: 'input,
     {
@@ -204,12 +195,5 @@ where
                 message_count: method.message_count,
             })
         })
-    }
-}
-
-impl<B: ?Sized, const ID: u8, A> Copy for Queue<'_, '_, '_, '_, '_, '_, '_, B, ID, A> {}
-impl<B: ?Sized, const ID: u8, A> Clone for Queue<'_, '_, '_, '_, '_, '_, '_, B, ID, A> {
-    fn clone(&self) -> Self {
-        *self
     }
 }

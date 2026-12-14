@@ -3,9 +3,8 @@ use std::task;
 use dope::core::driver::schedule::ready::wake::fanout;
 use dope_amqp091::adapter::{channel, conn};
 use dope_amqp091::failure;
-use dope_fiber::abi::Fiber;
-use dope_fiber::context;
-use o3::base::cell::local;
+use dope_fiber::task::{Fiber, context::PollCall};
+use o3::depot::queue::resident::Refusal;
 
 #[derive(Debug)]
 pub enum Error {
@@ -30,37 +29,36 @@ pub struct Probe<'o, 'r, 'c, 'b, 'd> {
     pub(crate) phase: Phase,
 }
 
-impl<'o, 'r, 'c, 'b, 'd> Fiber<'d> for Probe<'o, 'r, 'c, 'b, 'd> {
+impl<'d> Fiber<'d> for Probe<'_, '_, '_, '_, 'd> {
     type Output = Result<(), Error>;
 
-    fn poll(call: context::PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
-        let (this, mut cx) = call.into_parts();
+    fn poll(call: PollCall<'_, '_, 'd, Self>) -> task::Poll<Self::Output> {
+        let (this, cx) = call.into_parts();
         let this = this.get_mut();
         match this.phase {
             Phase::Owner => {
-                let wake = cx.as_ref().completion();
-                if let Err(error) = this.channels.watch_flow(&mut this.owner, &wake) {
-                    return task::Poll::Ready(Err(Error::Owner(error)));
-                }
+                let wake = cx.completion();
+                this.channels
+                    .watch_flow(&mut this.owner, &wake)
+                    .map_err(Error::Owner)?;
                 this.phase = Phase::Contender;
-                let local = local::Access::new(cx.as_mut().region_token());
+                let local = cx.region_token();
                 this.connection.control().retire(local, this.target);
                 task::Poll::Pending
             }
             Phase::Contender => {
-                let wake = cx.as_ref().completion();
+                let wake = cx.completion();
                 match this.channels.watch_flow(&mut this.contender, &wake) {
                     Ok(()) => return task::Poll::Ready(Err(Error::Reused)),
-                    Err(failure::Error::Fanout(fanout::Error::Full)) => {}
+                    Err(failure::Error::Fanout(Refusal::Full)) => {}
                     Err(error) => return task::Poll::Ready(Err(Error::Contender(error))),
                 }
                 this.owner.clear();
-                let wake = cx.as_ref().completion();
-                if let Err(error) = this.channels.watch_flow(&mut this.contender, &wake) {
-                    return task::Poll::Ready(Err(Error::Held(error)));
-                }
+                this.channels
+                    .watch_flow(&mut this.contender, &wake)
+                    .map_err(Error::Held)?;
                 this.phase = Phase::Done;
-                let local = local::Access::new(cx.as_mut().region_token());
+                let local = cx.region_token();
                 this.connection.control().retire(local, this.target);
                 task::Poll::Pending
             }

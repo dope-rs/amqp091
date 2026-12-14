@@ -2,7 +2,7 @@ use std::num;
 
 use crate::failure;
 use crate::failure::wire::{Encoding, field::Fault};
-use crate::message::field::{self, view};
+use crate::message::field::{self, tag, view};
 use crate::protocol::wire::Put;
 use crate::protocol::wire::text::long;
 
@@ -36,7 +36,6 @@ pub(super) enum Kind {
 }
 
 fn try_depth(child: u8) -> Result<u8, failure::Error> {
-    // Every value leaves room for its enclosing root table.
     let actual = usize::from(child) + 2;
     if actual > field::MAX_DEPTH {
         return Err(failure::Error::Field(Fault::Depth {
@@ -100,7 +99,7 @@ impl Value {
         let len = field::sum(Encoding::FieldTable, value.encoded_len(), PREFIX)?;
         let depth = value
             .entries()
-            .fold(0u8, |depth, (_, value)| depth.max(value.depth));
+            .fold(0u8, |depth, entry| depth.max(entry.1.depth));
         let depth = try_depth(depth)?;
         Ok(Self {
             kind: Kind::Table(value),
@@ -124,76 +123,76 @@ impl Value {
     pub(crate) fn encode<S: Put>(&self, output: &mut S) {
         match &self.kind {
             Kind::Bool(value) => {
-                output.put_u8(b't');
+                output.put_u8(tag::BOOL);
                 output.put_bool(*value);
             }
             Kind::I8(value) => {
-                output.put_u8(b'b');
+                output.put_u8(tag::I8);
                 output.put_i8(*value);
             }
             Kind::U8(value) => {
-                output.put_u8(b'B');
+                output.put_u8(tag::U8);
                 output.put_u8(*value);
             }
             Kind::I16(value) => {
-                output.put_u8(b's');
+                output.put_u8(tag::I16);
                 output.put_i16(*value);
             }
             Kind::U16(value) => {
-                output.put_u8(b'u');
+                output.put_u8(tag::U16);
                 output.put_u16(*value);
             }
             Kind::I32(value) => {
-                output.put_u8(b'I');
+                output.put_u8(tag::I32);
                 output.put_i32(*value);
             }
             Kind::U32(value) => {
-                output.put_u8(b'i');
+                output.put_u8(tag::U32);
                 output.put_u32(*value);
             }
             Kind::I64(value) => {
-                output.put_u8(b'l');
+                output.put_u8(tag::I64);
                 output.put_i64(*value);
             }
             Kind::U64(value) => {
-                output.put_u8(b'L');
+                output.put_u8(tag::U64);
                 output.put_u64(*value);
             }
             Kind::F32(value) => {
-                output.put_u8(b'f');
+                output.put_u8(tag::F32);
                 output.put_f32(*value);
             }
             Kind::F64(value) => {
-                output.put_u8(b'd');
+                output.put_u8(tag::F64);
                 output.put_f64(*value);
             }
             Kind::Decimal { scale, value } => {
-                output.put_u8(b'D');
+                output.put_u8(tag::DECIMAL);
                 output.put_u8(*scale);
                 output.put_i32(*value);
             }
             Kind::String(value) => {
-                output.put_u8(b'S');
+                output.put_u8(tag::STRING);
                 output.put_long(value.as_long());
             }
             Kind::Array(items) => {
-                output.put_u8(b'A');
+                output.put_u8(tag::ARRAY);
                 output.put_u32(self.len.get() - PREFIX.get());
                 for item in items {
                     item.encode(output);
                 }
             }
             Kind::Timestamp(value) => {
-                output.put_u8(b'T');
+                output.put_u8(tag::TIMESTAMP);
                 output.put_u64(*value);
             }
             Kind::Table(table) => {
-                output.put_u8(b'F');
+                output.put_u8(tag::TABLE);
                 table.encode(output);
             }
-            Kind::Void => output.put_u8(b'V'),
+            Kind::Void => output.put_u8(tag::VOID),
             Kind::Bytes(value) => {
-                output.put_u8(b'x');
+                output.put_u8(tag::BYTES);
                 output.put_long(value.as_long());
             }
         }

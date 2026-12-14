@@ -1,18 +1,17 @@
 use o3::buffer::pool;
-use o3::buffer::write::{Sink as _, consume};
+use o3::buffer::write::{Sink as _, consume, consume::Consume as _};
 
 use crate::protocol::wire::text::{long, short};
 
-pub(crate) mod bytes;
 pub mod content;
-mod encoded;
 pub mod frame;
 pub(crate) mod outputs;
 pub mod reader;
 pub(crate) mod schema;
+mod sealed;
 pub mod text;
 
-pub(crate) use encoded::Encoded;
+pub(crate) use sealed::{Encoded, Patch, Stored};
 
 /// Contiguous, transactional output used by protocol encoders.
 /// Implementations retain the first exact failure until the frame is finished.
@@ -51,13 +50,13 @@ impl Writer {
     }
 
     pub(in crate::protocol::wire) fn position(&self) -> u32 {
-        self.lease.len() as u32
+        self.lease.remaining() as u32
     }
 }
 
 impl Write for Writer {
     fn len(&self) -> usize {
-        self.lease.len()
+        self.lease.remaining()
     }
 
     fn status(&self) -> Result<(), consume::Error> {
@@ -124,7 +123,6 @@ pub(crate) struct Identity<'a> {
 }
 
 impl<'a> Identity<'a> {
-    #[inline]
     pub(crate) fn of(bytes: &'a [u8]) -> Self {
         Self {
             bytes,

@@ -29,11 +29,9 @@ pub(crate) trait Proof: Copy {
 
     fn offsets(&self) -> &[Offset];
 
-    fn offsets_mut(&mut self) -> &mut [Offset];
-
-    fn validate(&self, cap: usize) -> Result<(), Fault>;
-
-    fn shift_suffix(&mut self, _delta: i64) {}
+    fn suffix<'a>(&self, _: &'a [u8]) -> Result<&'a [u8], Fault> {
+        Ok(&[])
+    }
 }
 
 impl<const N: usize> Proof for [Offset; N] {
@@ -42,24 +40,12 @@ impl<const N: usize> Proof for [Offset; N] {
     fn offsets(&self) -> &[Offset] {
         self
     }
-
-    fn offsets_mut(&mut self) -> &mut [Offset] {
-        self
-    }
-
-    fn validate(&self, _cap: usize) -> Result<(), Fault> {
-        Ok(())
-    }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Identity<const N: usize> {
     offsets: [Offset; N],
     start: Offset,
-}
-
-pub(crate) trait Suffixed: Proof {
-    fn start(&self) -> Offset;
 }
 
 impl<const N: usize> Identity<N> {
@@ -75,28 +61,13 @@ impl<const N: usize> Proof for Identity<N> {
         &self.offsets
     }
 
-    fn offsets_mut(&mut self) -> &mut [Offset] {
-        &mut self.offsets
-    }
-
-    fn validate(&self, cap: usize) -> Result<(), Fault> {
-        if self.start.get() as usize > cap {
-            return Err(Fault::EncodedSuffix {
+    fn suffix<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8], Fault> {
+        bytes
+            .get(self.start.get() as usize..)
+            .ok_or(Fault::EncodedSuffix {
                 offset: self.start.get(),
-                available: cap,
-            });
-        }
-        Ok(())
-    }
-
-    fn shift_suffix(&mut self, delta: i64) {
-        self.start = Offset::new((i64::from(self.start.get()) + delta) as u32);
-    }
-}
-
-impl<const N: usize> Suffixed for Identity<N> {
-    fn start(&self) -> Offset {
-        self.start
+                available: bytes.len(),
+            })
     }
 }
 

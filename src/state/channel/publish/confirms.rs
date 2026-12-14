@@ -1,284 +1,369 @@
-use std::{marker, num};
+use std::{marker, mem, num::NonZero};
 
-use dope::core::driver::schedule::ready::wake;
-use o3::alloc;
+use dope::core::driver::schedule::ready::wake::{self, store};
+use o3::alloc::{self, array};
 use o3::depot::capacity;
-use o3::depot::queue::indexed::fifo::staged;
-use wake::store;
 
-use crate::failure::{terminal, wire};
+use crate::failure::{
+    self, terminal,
+    wire::{Capacity, Fault},
+};
+use crate::protocol::Confirmation;
+use crate::service::{Coord, cancel::Ticket};
 use crate::state::channel::cancel::lanes;
-use crate::{failure, protocol};
+use crate::state::channel::publish::streams;
+use crate::state::channels;
 
-pub(crate) struct Ledger<'c, 'b, 'd> {
-    cursor: Cursor,
-    slots: staged::Table<Key<'d>, Pending<'d>, Settled<'c, 'b, 'd>>,
-}
-
-struct Cursor {
-    raw: u64,
-    tag: u64,
-}
-
-impl Cursor {
-    const TAG_MAX: u64 = i64::MAX as u64;
-}
-
-struct Pending<'d> {
-    cancelled: bool,
-    wake: store::Slot<'d>,
-}
-
-struct Settled<'c, 'b, 'd> {
-    outcome: Result<protocol::Confirmation, terminal::Outcome<'c, 'b, 'd>>,
+pub enum Reap {
+    Stale,
+    Applied,
 }
 
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Key<'d> {
-    raw: num::NonZero<u64>,
+pub struct Key<'d> {
+    raw: NonZero<u64>,
     brand: marker::PhantomData<&'d mut &'d ()>,
 }
 
-impl<'d> Key<'d> {
-    const fn new(raw: num::NonZero<u64>) -> Self {
+impl Key<'_> {
+    const fn new(raw: NonZero<u64>) -> Self {
         Self {
             raw,
             brand: marker::PhantomData,
         }
     }
+}
 
-    fn index(self, cap: num::NonZero<u32>) -> u32 {
-        ((self.raw.get() - 1) % u64::from(cap.get())) as u32
-    }
-
-    fn try_index(self, cap: capacity::Count) -> Option<u32> {
-        Some(self.index(cap.nonzero()?))
+impl From<Key<'_>> for NonZero<u64> {
+    fn from(value: Key<'_>) -> Self {
+        value.raw
     }
 }
 
-impl<'c, 'b, 'd> Ledger<'c, 'b, 'd> {
-    pub(crate) fn try_new(cap: capacity::Count) -> Result<Self, alloc::Error> {
-        Ok(Self {
-            cursor: Cursor { raw: 0, tag: 0 },
-            slots: staged::Table::try_count(cap)?,
-        })
+type Reply<'c, 'b, 'd> = Result<Confirmation, terminal::Outcome<'c, 'b, 'd>>;
+
+pub struct Pending<'d> {
+    cancelled: bool,
+    wake: store::Slot<'d>,
+}
+
+enum Row<'c, 'b, 'd> {
+    Queue(Option<(Key<'d>, Pending<'d>)>),
+    Parked(Key<'d>, Reply<'c, 'b, 'd>),
+}
+
+impl alloc::Blank for Row<'_, '_, '_> {
+    const BLANK: Self = Self::Queue(None);
+}
+
+impl<'c, 'b, 'd> Row<'c, 'b, 'd> {
+    fn settle(&mut self, used: &mut u32, out: Result<Confirmation, &terminal::Lease<'c, 'b, 'd>>) {
+        let Self::Queue(Some((key, item))) = self else {
+            return;
+        };
+        if item.cancelled {
+            *self = Self::Queue(None);
+            *used -= 1;
+            return;
+        }
+        let wake = mem::replace(&mut item.wake, store::Slot::empty());
+        *self = Self::Parked(*key, out.map_err(terminal::Outcome::retain));
+        wake.wake_once();
+    }
+}
+
+#[derive(Default)]
+struct Sequence {
+    raw: u64,
+    tag: u64,
+}
+
+pub struct Ledger<'c, 'b, 'd> {
+    issued: Sequence,
+    settled: u64,
+    slots: array::raw::Block<Row<'c, 'b, 'd>, capacity::Count, u32>,
+}
+
+pub enum Found<'a, 'c, 'b, 'd> {
+    Pending(&'a mut Pending<'d>),
+    Ready(Reply<'c, 'b, 'd>),
+}
+
+pub struct Vacancy<'a, 'd> {
+    issued: &'a mut Sequence,
+    used: &'a mut u32,
+    slot: &'a mut Option<(Key<'d>, Pending<'d>)>,
+    offset: u32,
+    key: Key<'d>,
+    tag: NonZero<u64>,
+}
+
+impl<'d> Vacancy<'_, 'd> {
+    pub(crate) fn try_publish<'o, const ID: u8>(
+        self,
+        flight: streams::Idle<'_>,
+        owner: &'o Coord<'d, ID>,
+        index: channels::Index<'_, ID>,
+        lease: channels::Lease<'d, ID>,
+    ) -> Result<
+        (
+            Ticket<'o, 'd, lanes::Publish, ID>,
+            Ticket<'o, 'd, lanes::Confirm, ID>,
+        ),
+        failure::Error,
+    > {
+        let slot = lanes::Slot::new(self.offset);
+        let ack = Ticket::try_new(owner, index, lease, slot, self.key)
+            .map_err(failure::Error::Cancellation)?;
+        let send = flight.try_start(owner, index, lease, &ack)?;
+        self.commit();
+        Ok((send, ack))
     }
 
-    pub(crate) const fn published(&self) -> u64 {
-        self.cursor.tag
-    }
-
-    pub(crate) fn try_reserve<R>(
-        &mut self,
-        admit: impl FnOnce(lanes::Slot<lanes::Confirm>, Key<'d>) -> Result<R, failure::Error>,
-    ) -> Result<R, failure::Error> {
-        let Self { cursor, slots, .. } = self;
-        let used = slots.len();
-        let max = slots.capacity();
-        let Some(entry) = max
-            .nonzero()
-            .filter(|_| used < max.get())
-            .and_then(|cap| slots.entry((cursor.raw % u64::from(cap.get())) as u32))
-        else {
-            return Err(failure::Error::Capacity(wire::Capacity::PublishConfirm {
-                used,
-                max,
-            }));
-        };
-        let Some(tag) = num::NonZero::<u64>::MIN
-            .checked_add(cursor.tag)
-            .filter(|tag| tag.get() <= Cursor::TAG_MAX)
-        else {
-            return Err(failure::Error::Capacity(wire::Capacity::DeliveryTag {
-                current: cursor.tag,
-                max: Cursor::TAG_MAX,
-            }));
-        };
-        let Some(raw) = num::NonZero::<u64>::MIN.checked_add(cursor.raw) else {
-            return Err(failure::Error::Capacity(
-                wire::Capacity::ConfirmGeneration {
-                    current: cursor.raw,
-                    tag: tag.get(),
-                },
-            ));
-        };
-        let key = Key::new(raw);
-        let entry = match entry {
-            staged::Entry::Vacant(entry) => entry,
-            staged::Entry::Queued(entry) => {
-                return Err(failure::Error::Capacity(wire::Capacity::ConfirmSlot {
-                    next: key.raw.get(),
-                    occupied: entry.key().raw.get(),
-                    index: entry.index(),
-                }));
-            }
-            staged::Entry::Parked(entry) => {
-                return Err(failure::Error::Capacity(wire::Capacity::ConfirmSlot {
-                    next: key.raw.get(),
-                    occupied: entry.key().raw.get(),
-                    index: entry.index(),
-                }));
-            }
-        };
-        let admitted = admit(lanes::Slot::new(entry.index()), key)?;
-        entry.insert(
-            key,
+    pub fn commit(self) -> Key<'d> {
+        *self.slot = Some((
+            self.key,
             Pending {
                 cancelled: false,
                 wake: store::Slot::empty(),
             },
-        );
-        cursor.raw = raw.get();
-        cursor.tag = tag.get();
-        Ok(admitted)
+        ));
+        *self.used += 1;
+        self.issued.raw = self.key.raw.get();
+        self.issued.tag = self.tag.get();
+        self.key
+    }
+}
+
+impl<'c, 'b, 'd> Ledger<'c, 'b, 'd> {
+    const TAG_MAX: u64 = i64::MAX as u64;
+
+    pub fn try_new(cap: capacity::Count) -> Result<Self, alloc::Error> {
+        Ok(Self {
+            issued: Sequence::default(),
+            settled: 0,
+            slots: array::raw::Fill::new(array::raw::Block::try_new(cap, 0)?).blank(),
+        })
+    }
+
+    pub const fn published(&self) -> u64 {
+        self.issued.tag
+    }
+
+    pub const fn len(&self) -> usize {
+        *self.slots.state() as usize
+    }
+
+    pub fn vacancy(&mut self) -> Result<Vacancy<'_, 'd>, failure::Error> {
+        let max = *self.slots.extent();
+        let used = self.len();
+        let full = || failure::Error::Capacity(Capacity::PublishConfirm { used, max });
+        let cap = max
+            .nonzero()
+            .filter(|cap| used < cap.get() as usize)
+            .ok_or_else(full)?;
+        let issued = &mut self.issued;
+        let Some(tag) = NonZero::<u64>::MIN
+            .checked_add(issued.tag)
+            .filter(|n| n.get() <= Self::TAG_MAX)
+        else {
+            return Err(failure::Error::Capacity(Capacity::DeliveryTag {
+                current: issued.tag,
+                max: Self::TAG_MAX,
+            }));
+        };
+        let Some(raw) = NonZero::<u64>::MIN.checked_add(issued.raw) else {
+            return Err(failure::Error::Capacity(Capacity::ConfirmGeneration {
+                current: issued.raw,
+                tag: tag.get(),
+            }));
+        };
+        let offset = (issued.raw % u64::from(cap.get())) as u32;
+        let (used, rows) = self.slots.parts_mut();
+        let slot = match rows.get_mut(offset as usize).ok_or_else(full)? {
+            Row::Queue(slot @ None) => slot,
+            Row::Queue(Some((held, _))) | Row::Parked(held, _) => {
+                return Err(failure::Error::Capacity(Capacity::ConfirmSlot {
+                    next: raw.get(),
+                    occupied: held.raw.get(),
+                    index: offset,
+                }));
+            }
+        };
+        Ok(Vacancy {
+            issued,
+            used,
+            slot,
+            offset,
+            key: Key::new(raw),
+            tag,
+        })
+    }
+
+    fn position(&mut self, raw: NonZero<u64>) -> Option<(&mut u32, &mut Row<'c, 'b, 'd>)> {
+        let (used, rows) = self.slots.parts_mut();
+        let at = (raw.get() - 1).checked_rem(rows.len() as u64)?;
+        Some((used, rows.get_mut(at as usize)?))
+    }
+
+    fn window(&mut self, after: u64, end: u64) -> (&mut u32, [&mut [Row<'c, 'b, 'd>]; 2]) {
+        let (used, rows) = self.slots.parts_mut();
+        let cap = rows.len() as u64;
+        let start = after.max(self.issued.raw.saturating_sub(cap));
+        let count = end.saturating_sub(start) as usize;
+        if count == 0 || *used == 0 {
+            return (used, [&mut [], &mut []]);
+        }
+        let (head, tail) = rows.split_at_mut(start.checked_rem(cap).unwrap_or_default() as usize);
+        let first = count.min(tail.len());
+        let Some(last) = head.get_mut(..count - first) else {
+            unreachable!("window")
+        };
+        (used, [tail.split_at_mut(first).0, last])
+    }
+
+    pub fn take(&mut self, key: Key<'d>) -> Option<Found<'_, 'c, 'b, 'd>> {
+        let (used, row) = self.position(key.raw)?;
+        if matches!(row, Row::Parked(held, _) if *held == key) {
+            return match mem::replace(row, Row::Queue(None)) {
+                Row::Parked(_, out) => {
+                    *used -= 1;
+                    Some(Found::Ready(out))
+                }
+                _ => None,
+            };
+        }
+        match row {
+            Row::Queue(Some((held, item))) if *held == key => Some(Found::Pending(item)),
+            _ => None,
+        }
     }
 
     pub(crate) fn poll(
         &mut self,
         key: Key<'d>,
-        wake: wake::Waker<'d>,
-    ) -> Option<Result<Option<protocol::Confirmation>, terminal::Outcome<'c, 'b, 'd>>> {
-        let index = key.try_index(self.slots.capacity())?;
-        match self.slots.entry(index) {
-            Some(staged::Entry::Parked(entry)) if *entry.key() == key => {
-                Some(entry.take().1.outcome.map(Some))
+        wake: wake::Address<'d>,
+    ) -> Option<Result<Option<Confirmation>, terminal::Outcome<'c, 'b, 'd>>> {
+        Some(match self.take(key)? {
+            Found::Pending(item) => {
+                item.wake.set(wake);
+                Ok(None)
             }
-            Some(staged::Entry::Queued(mut entry)) if *entry.key() == key => {
-                entry.as_mut().wake.set(wake);
-                Some(Ok(None))
-            }
-            Some(_) | None => None,
-        }
+            Found::Ready(out) => out.map(Some),
+        })
     }
 
-    pub(crate) fn complete(
+    pub fn reap(&mut self, raw: NonZero<u64>) -> Reap {
+        match self.take(Key::new(raw)) {
+            Some(Found::Pending(item)) => {
+                item.cancelled = true;
+                item.wake.clear();
+            }
+            Some(Found::Ready(_)) => {}
+            None => return Reap::Stale,
+        }
+        Reap::Applied
+    }
+
+    pub fn complete(
         &mut self,
-        published: u64,
+        limit: u64,
         tag: u64,
         many: bool,
-        out: protocol::Confirmation,
+        out: Confirmation,
     ) -> Result<(), failure::Error> {
+        let tag = if many && tag == 0 {
+            if limit == 0 {
+                return Ok(());
+            }
+            limit
+        } else {
+            tag
+        };
+        let Some(tag) = NonZero::new(tag).filter(|n| n.get() <= limit) else {
+            return Err(failure::Error::Protocol(Fault::ConfirmTag {
+                tag,
+                published: limit,
+                multiple: many,
+            }));
+        };
+        let raw = tag.saturating_add(self.issued.raw - self.issued.tag);
         if many {
-            let tag = if tag == 0 {
-                if published == 0 {
-                    return Ok(());
+            let end = raw.get().min(self.issued.raw);
+            if end > self.settled {
+                let (used, parts) = self.window(self.settled, end);
+                for rows in parts {
+                    for row in rows {
+                        row.settle(used, Ok(out));
+                    }
                 }
-                published
-            } else {
-                tag
-            };
-            let key = self.try_key(tag, true, published)?;
-            while let Some(entry) = self.slots.front() {
-                if entry.key().raw > key.raw {
-                    break;
-                }
-                Self::settle(entry, out);
+                self.settled = end;
             }
-            return Ok(());
-        }
-        let key = self.try_key(tag, false, published)?;
-        if let Some(index) = key.try_index(self.slots.capacity()) {
-            match self.slots.entry(index) {
-                Some(staged::Entry::Queued(entry)) if *entry.key() == key => {
-                    Self::settle(entry, out);
-                }
-                Some(_) | None => {}
-            }
+        } else if let Some((used, row)) = self.position(raw)
+            && matches!(row, Row::Queue(Some((held, _))) if held.raw == raw)
+        {
+            row.settle(used, Ok(out));
         }
         Ok(())
     }
 
-    pub(crate) fn retire_epoch(&mut self) {
-        self.slots.clear();
-        self.cursor.tag = 0;
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.slots.is_empty()
-    }
-
-    pub(crate) fn close(&mut self) {
-        while let Some(entry) = self.slots.front() {
-            entry.take().1.wake.wake_once();
-        }
-    }
-
-    pub(crate) fn reap(&mut self, raw: num::NonZero<u64>) -> Option<()> {
-        let key = Key::new(raw);
-        let index = key.try_index(self.slots.capacity())?;
-        match self.slots.entry(index) {
-            Some(staged::Entry::Queued(mut entry)) if *entry.key() == key => {
-                let item = entry.as_mut();
-                item.cancelled = true;
-                item.wake.clear();
-            }
-            Some(staged::Entry::Parked(entry)) if *entry.key() == key => entry.clear(),
-            Some(_) | None => return None,
-        }
-        Some(())
-    }
-
-    pub(crate) fn fail_all(&mut self, cause: &terminal::Lease<'c, 'b, 'd>) {
-        for index in 0..self.slots.capacity().raw() {
-            if let Some(staged::Entry::Parked(mut entry)) = self.slots.entry(index)
-                && let Err(out) = &mut entry.as_mut().outcome
-            {
-                out.replace(cause);
+    pub fn retire_epoch(&mut self) {
+        let (used, parts) = self.window(0, self.issued.raw);
+        'parts: for rows in parts {
+            for row in rows {
+                if !matches!(row, Row::Queue(None)) {
+                    *row = Row::Queue(None);
+                    *used -= 1;
+                    if *used == 0 {
+                        break 'parts;
+                    }
+                }
             }
         }
-        while let Some(entry) = self.slots.front() {
-            if entry.as_ref().cancelled {
-                entry.clear();
-                continue;
+        self.settled = self.issued.raw;
+        self.issued.tag = 0;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn close(&mut self) {
+        let (used, parts) = self.window(self.settled, self.issued.raw);
+        for rows in parts {
+            for row in rows {
+                if let Row::Queue(Some((_, item))) = row {
+                    let wake = mem::replace(&mut item.wake, store::Slot::empty());
+                    *row = Row::Queue(None);
+                    *used -= 1;
+                    wake.wake_once();
+                }
             }
-            let item = Settled {
-                outcome: Err(terminal::Outcome::retain(cause)),
-            };
-            entry.set_parked(item).wake.wake_once();
         }
+        self.settled = self.issued.raw;
     }
 
-    /// The receive cutoff belongs to this live epoch. Commits preserve raw - tag.
-    fn try_key(&self, tag: u64, many: bool, published: u64) -> Result<Key<'d>, failure::Error> {
-        let Some(tag) = num::NonZero::new(tag).filter(|tag| tag.get() <= published) else {
-            return Err(failure::Error::Protocol(wire::Fault::ConfirmTag {
-                tag,
-                published,
-                multiple: many,
-            }));
-        };
-        Ok(Key::new(
-            tag.saturating_add(self.cursor.raw - self.cursor.tag),
-        ))
-    }
-
-    fn settle(
-        entry: staged::Slot<'_, Key<'d>, Pending<'d>, Settled<'c, 'b, 'd>, staged::Queued>,
-        out: protocol::Confirmation,
-    ) {
-        if entry.as_ref().cancelled {
-            entry.clear();
-            return;
+    pub fn fail_all(&mut self, cause: &terminal::Lease<'c, 'b, 'd>) {
+        let (used, parts) = self.window(0, self.issued.raw);
+        for rows in parts {
+            for row in rows {
+                if let Row::Parked(_, Err(old)) = row {
+                    old.replace(cause);
+                } else {
+                    row.settle(used, Err(cause));
+                }
+            }
         }
-        let item = Settled { outcome: Ok(out) };
-        entry.set_parked(item).wake.wake_once();
+        self.settled = self.issued.raw;
     }
 }
 
 const _: () = {
-    use std::mem;
-
     assert!(mem::size_of::<Key<'_>>() == mem::size_of::<u64>());
     assert!(mem::size_of::<Option<Key<'_>>>() == mem::size_of::<u64>());
     assert!(mem::size_of::<Pending<'_>>() == 3 * mem::size_of::<u64>());
-    assert!(mem::size_of::<Settled<'_, '_, '_>>() == 2 * mem::size_of::<u64>());
-    assert!(staged::Table::<Key<'_>, Pending<'_>, Settled<'_, '_, '_>>::SLOT_BYTES == 48);
-    assert!(mem::size_of::<Ledger<'_, '_, '_>>() == 6 * mem::size_of::<u64>());
+    assert!(mem::size_of::<Reply<'_, '_, '_>>() == 2 * mem::size_of::<u64>());
+    assert!(mem::size_of::<Row<'_, '_, '_>>() <= 48);
+    assert!(mem::size_of::<Ledger<'_, '_, '_>>() <= 6 * mem::size_of::<u64>());
 };
-
-impl From<Key<'_>> for num::NonZero<u64> {
-    fn from(value: Key<'_>) -> Self {
-        value.raw
-    }
-}

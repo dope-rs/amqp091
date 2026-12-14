@@ -1,7 +1,6 @@
 use std::num;
 
-use o3::buffer::hold::scope;
-use o3::buffer::{self};
+use o3::buffer::resident::Budget;
 
 use crate::failure;
 use crate::failure::wire::{Allocation, Fault};
@@ -51,10 +50,6 @@ impl method::Args for Qos {
 
 impl method::Request for Qos {
     type Response = QosOk;
-}
-
-impl<'d> method::Op<'d> for Qos {
-    type Output<'b, Consumer> = ();
 }
 
 pub struct QosOk;
@@ -109,10 +104,6 @@ impl<M: ack::Mode> method::Request for Consume<'_, M> {
     type Response = ConsumeReply;
 }
 
-impl<'d, M: ack::Mode> method::Op<'d> for Consume<'_, M> {
-    type Output<'b, Consumer> = protocol::Consumer<'b, 'd, Consumer, M>;
-}
-
 pub struct ConsumeOk<'b, 'd> {
     pub consumer_tag: resident::Short<'b, 'd>,
 }
@@ -134,12 +125,11 @@ impl method::Spec for ConsumeReply {
 
 impl method::Reply for ConsumeReply {
     const KIND: method::Kind = method::Kind::Consume;
-    type Output<'b, 'd, Consumer> = protocol::Registration<'b, 'd, Consumer>;
-    type Value<'b, 'd, Consumer> = protocol::Registration<'b, 'd, Consumer>;
+    type Output<'c, 'b: 'c, 'd: 'b, Consumer> = protocol::Registration<'b, 'd, Consumer>;
 
-    fn project<'b, 'd, Consumer>(
-        reply: protocol::Response<'b, 'd, Consumer>,
-    ) -> Result<Self::Output<'b, 'd, Consumer>, failure::Error> {
+    fn project<'c, 'b: 'c, 'd: 'b, Consumer>(
+        reply: protocol::Response<'c, 'b, 'd, Consumer>,
+    ) -> Result<Self::Output<'c, 'b, 'd, Consumer>, failure::Error> {
         match reply {
             protocol::Response::BasicConsumeOk(ok, key) => {
                 Ok(protocol::Registration::Registered(ok, key))
@@ -154,9 +144,7 @@ impl method::Reply for ConsumeReply {
 }
 
 impl<'input> View<'input> {
-    pub(crate) fn read<'d, R: buffer::Cursor + 'input>(
-        input: &scope::Deferred<'input, 'd, R>,
-    ) -> Result<Self, failure::Error> {
+    pub(crate) fn read(input: &'input [u8]) -> Result<Self, failure::Error> {
         fields::Decoder::<ConsumerTag>::decode(input, CONSUMER_TAG).map(|tag| Self { tag })
     }
 
@@ -166,12 +154,9 @@ impl<'input> View<'input> {
 
     pub(crate) fn try_retain<'b, 'd>(
         &self,
-        budget: &buffer::resident::Budget<'d>,
+        budget: &Budget<'d>,
     ) -> Result<resident::Short<'b, 'd>, failure::Error> {
-        Ok(self
-            .tag
-            .try_copy(Allocation::BrokerConsumer, budget)?
-            .into())
+        Ok(resident::Exact::try_copy(self.tag, Allocation::BrokerConsumer, budget)?.into())
     }
 }
 
@@ -225,18 +210,18 @@ fn write_cancel<S: wire::Put>(out: &mut S, tag: short::Short<'_>, wait: bool) {
     out.put_bits([wait]);
 }
 
-pub struct CancelOk<'d> {
-    pub consumer_tag: resident::Exact<'d>,
+pub struct CancelOk<Tag> {
+    pub consumer_tag: Tag,
 }
 
-impl method::Spec for CancelOk<'_> {
+impl<Tag> method::Spec for CancelOk<Tag> {
     const ID: method::Id = CANCEL_OK;
 }
 
-impl<'d> CancelOk<'d> {
-    pub(crate) fn read<'input, R: buffer::Cursor + 'input>(
-        input: &scope::Deferred<'input, 'd, R>,
-        budget: &buffer::resident::Budget<'d>,
+impl<'d> CancelOk<resident::Exact<'d>> {
+    pub(crate) fn read<'input>(
+        input: &'input [u8],
+        budget: &Budget<'d>,
     ) -> Result<Self, failure::Error> {
         let ((), text) = fields::Decoder::<ConsumerTag>::retain(input, budget, |dec| {
             let (text, dec) = dec.short(CONSUMER_TAG)?;
@@ -246,9 +231,9 @@ impl<'d> CancelOk<'d> {
     }
 }
 
-impl method::Args for CancelOk<'_> {
+impl method::Args for CancelOk<short::Short<'_>> {
     fn write_args<S: wire::Put>(&self, out: &mut S) {
-        out.put_short(short::Short::from(&self.consumer_tag));
+        out.put_short(self.consumer_tag);
     }
 }
 
@@ -282,9 +267,7 @@ impl method::Spec for Return<'_> {
 }
 
 impl<'input> Return<'input> {
-    pub(crate) fn read<'d, R: buffer::Cursor + 'input>(
-        input: &scope::Deferred<'input, 'd, R>,
-    ) -> Result<Self, failure::Error> {
+    pub(crate) fn read(input: &'input [u8]) -> Result<Self, failure::Error> {
         let (code, text) = fields::View::<content::ReturnText, 3>::decode(input, |mut dec| {
             let code = dec.read::<u16>()?;
             let (_, dec) = dec.short(content::ReturnText::REPLY)?;
@@ -313,7 +296,6 @@ impl<'input> Return<'input> {
 
 pub struct Deliver<'a> {
     pub delivery_tag: num::NonZero<u64>,
-    pub redelivered: bool,
     pub(crate) text: fields::View<'a, content::DeliveryText, 3>,
 }
 
@@ -321,23 +303,43 @@ impl method::Spec for Deliver<'_> {
     const ID: method::Id = DELIVER;
 }
 
+type Input<'a, const N: usize> = fields::Decoder<'a, content::DeliveryText, [short::Short<'a>; N]>;
+
 impl<'input> Deliver<'input> {
-    pub(crate) fn read<'d, R: buffer::Cursor + 'input>(
-        input: &scope::Deferred<'input, 'd, R>,
+    pub(crate) fn read(input: &'input [u8]) -> Result<(Self, bool), failure::Error> {
+        let ((tag, again), text) = fields::View::decode(input, |dec| {
+            let (_, dec) = dec.short(content::DeliveryText::CONSUMER_TAG)?;
+            Self::fields(dec)
+        })?;
+        Ok((Self::try_new(tag, text)?, again))
+    }
+
+    pub(crate) fn get(input: &'input [u8]) -> Result<(Self, bool, u32), failure::Error> {
+        let (((tag, again), count), text) = fields::View::decode(input, |dec| {
+            let (meta, mut dec) = Self::fields(dec.absent(content::DeliveryText::CONSUMER_TAG))?;
+            let count = dec.read::<u32>()?;
+            Ok(((meta, count), dec))
+        })?;
+        Ok((Self::try_new(tag, text)?, again, count))
+    }
+
+    fn fields(
+        mut dec: Input<'input, 1>,
+    ) -> Result<((u64, bool), Input<'input, 3>), fields::Decode> {
+        let tag = dec.read::<u64>()?;
+        let again = dec.read::<u8>()? & 1 == 1;
+        let (_, dec) = dec.short(content::DeliveryText::EXCHANGE)?;
+        let (_, dec) = dec.short(content::DeliveryText::ROUTING_KEY)?;
+        Ok(((tag, again), dec))
+    }
+
+    fn try_new(
+        tag: u64,
+        text: fields::View<'input, content::DeliveryText, 3>,
     ) -> Result<Self, failure::Error> {
-        let ((tag, again), text) =
-            fields::View::<content::DeliveryText, 3>::decode(input, |dec| {
-                let (_, mut dec) = dec.short(content::DeliveryText::CONSUMER_TAG)?;
-                let tag = dec.read::<u64>()?;
-                let again = dec.read::<u8>()? & 1 == 1;
-                let (_, dec) = dec.short(content::DeliveryText::EXCHANGE)?;
-                let (_, dec) = dec.short(content::DeliveryText::ROUTING_KEY)?;
-                Ok(((tag, again), dec))
-            })?;
         Ok(Self {
             delivery_tag: num::NonZero::new(tag)
                 .ok_or_else(|| failure::Error::Protocol(Fault::DeliveryTagZero))?,
-            redelivered: again,
             text,
         })
     }
@@ -444,10 +446,6 @@ impl method::Args for Recover {
 
 impl method::Request for Recover {
     type Response = RecoverOk;
-}
-
-impl<'d> method::Op<'d> for Recover {
-    type Output<'b, Consumer> = ();
 }
 
 pub struct RecoverOk;

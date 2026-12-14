@@ -1,79 +1,92 @@
-
+use dope_amqp091::failure;
 use dope_amqp091::message::field::{Table, Value};
-use dope_amqp091::service::Spec;
-use dope_amqp091::{config, failure};
-use o3::buffer::storage;
+use o3::buffer::{self, storage};
 
 pub mod check;
+pub mod ledger;
+pub mod rounds;
 pub mod settings;
 mod sink;
 
 pub use sink::Sink;
 
-pub fn plan(capacity: config::Capacity) -> Result<Spec, failure::Error> {
-    let config = config::Config::new("guest", "guest")?.capacity(capacity);
-    Spec::try_new(config, 1, 1)
+pub struct Fields {
+    pub bytes: storage::Shared,
+    pub valid: bool,
 }
 
-pub fn canonical_table(reverse: bool) -> Result<Value, failure::Error> {
-    let mut nested = Table::new();
-    let mut entries = [("a", Value::from(1i32)), ("z", Value::from(2i32))];
-    if reverse {
-        entries.reverse();
-    }
-    for (key, value) in entries {
-        nested.insert(key, value)?;
+impl Fields {
+    pub fn table(reverse: bool) -> Result<Value, failure::Error> {
+        let mut nested = Table::new();
+        let mut entries = [("a", Value::from(1i32)), ("z", Value::from(2i32))];
+        if reverse {
+            entries.reverse();
+        }
+        for (key, value) in entries {
+            nested.insert(key, value)?;
+        }
+
+        let mut table = Table::new();
+        let mut entries = [
+            ("a-nested", Value::table(nested)?),
+            ("m-replaced", Value::string(b"obsolete".to_vec())?),
+            ("z-id", Value::from(7i32)),
+        ];
+        if reverse {
+            entries.reverse();
+        }
+        for (key, value) in entries {
+            table.insert(key, value)?;
+        }
+        table.insert("m-replaced", Value::from(true))?;
+        Value::table(table)
     }
 
-    let mut table = Table::new();
-    let mut entries = [
-        ("a-nested", Value::table(nested)?),
-        ("m-replaced", Value::string(b"obsolete".to_vec())?),
-        ("z-id", Value::from(7i32)),
-    ];
-    if reverse {
-        entries.reverse();
+    pub fn tagged(tag: u8) -> Result<Self, storage::AllocError> {
+        let payload: Option<&[u8]> = match tag {
+            b't' => Some(&[2]),
+            b'b' => Some(&[0x80]),
+            b'B' => Some(&[0xff]),
+            b'U' | b's' | b'u' => Some(&[0xff, 0xfe]),
+            b'I' | b'i' => Some(&[0xff, 0xff, 0xff, 0xfe]),
+            b'L' | b'l' | b'T' => Some(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe]),
+            b'f' => Some(&[0x3f, 0xc0, 0, 0]),
+            b'd' => Some(&[0x3f, 0xf8, 0, 0, 0, 0, 0, 0]),
+            b'D' => Some(&[2, 0xff, 0xff, 0xff, 0xfe]),
+            b'S' | b'x' => Some(&[0, 0, 0, 2, 0xff, 0]),
+            b'A' => Some(&[0, 0, 0, 3, b't', 2, b'V']),
+            b'F' => Some(&[0, 0, 0, 4, 1, b'n', b't', 2]),
+            b'V' => Some(&[]),
+            _ => None,
+        };
+        let data = payload.unwrap_or_default();
+        let mut key = [0, 0, 0, 0, 1, b'k', tag];
+        key[..4].copy_from_slice(&(6 + data.len() as u32).to_be_bytes());
+        Ok(Self {
+            bytes: Self::content(0, 1 << 13, [&key, data, &[1, b'z', b'V']])?,
+            valid: payload.is_some(),
+        })
     }
-    for (key, value) in entries {
-        table.insert(key, value)?;
+
+    pub fn content(
+        size: u64,
+        flags: u16,
+        [head, body, tail]: [&[u8]; 3],
+    ) -> Result<storage::Shared, storage::AllocError> {
+        let size = size.to_be_bytes();
+        let flags = flags.to_be_bytes();
+        let parts = [&[0, 60, 0, 0][..], &size, &flags, head, body, tail];
+        let Some(bytes) =
+            buffer::raw::Slices::try_new(parts).map_err(storage::AllocError::Capacity)?
+        else {
+            unreachable!("header")
+        };
+        Ok(bytes.try_owned()?.into_shared())
     }
-    table.insert("m-replaced", Value::from(true))?;
-    Value::table(table)
-}
 
-pub fn header(flags: u16, bytes: &[u8]) -> Result<storage::Shared, storage::AllocError> {
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&60_u16.to_be_bytes());
-    payload.extend_from_slice(&0_u16.to_be_bytes());
-    payload.extend_from_slice(&0_u64.to_be_bytes());
-    payload.extend_from_slice(&flags.to_be_bytes());
-    payload.extend_from_slice(bytes);
-    storage::Shared::try_copy(&payload)
-}
-
-pub fn tagged_header(tag: u8) -> Result<(storage::Shared, bool), storage::AllocError> {
-    let payload: Option<&[u8]> = match tag {
-        b't' => Some(&[2]),
-        b'b' => Some(&[0x80]),
-        b'B' => Some(&[0xff]),
-        b'U' | b's' | b'u' => Some(&[0xff, 0xfe]),
-        b'I' | b'i' => Some(&[0xff, 0xff, 0xff, 0xfe]),
-        b'L' | b'l' | b'T' => Some(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe]),
-        b'f' => Some(&[0x3f, 0xc0, 0, 0]),
-        b'd' => Some(&[0x3f, 0xf8, 0, 0, 0, 0, 0, 0]),
-        b'D' => Some(&[2, 0xff, 0xff, 0xff, 0xfe]),
-        b'S' | b'x' => Some(&[0, 0, 0, 2, 0xff, 0]),
-        b'A' => Some(&[0, 0, 0, 3, b't', 2, b'V']),
-        b'F' => Some(&[0, 0, 0, 4, 1, b'n', b't', 2]),
-        b'V' => Some(&[]),
-        _ => None,
-    };
-    let mut table = vec![0, 0, 0, 0, 1, b'k', tag];
-    table.extend_from_slice(payload.unwrap_or_default());
-    table.extend_from_slice(&[1, b'z', b'V']);
-    let len = (table.len() - 4) as u32;
-    table[..4].copy_from_slice(&len.to_be_bytes());
-    Ok((header(1 << 13, &table)?, payload.is_some()))
+    pub fn header(flags: u16, bytes: &[u8]) -> Result<storage::Shared, storage::AllocError> {
+        Self::content(0, flags, [bytes, &[], &[]])
+    }
 }
 
 pub const NESTED_INVALID_TAG: &[u8] = &[

@@ -1,26 +1,26 @@
-use crate::state::channel::methods::entry;
+use crate::state::channel::methods::entries;
 use crate::state::channel::methods::send::Effect;
 
 /// Exclusive claim on the current control operation.
 #[repr(transparent)]
 pub(crate) struct Pending<'a, 'b, 'd> {
-    state: &'a mut entry::Pending<'b, 'd>,
+    state: &'a mut entries::Pending<'b, 'd>,
 }
 
 impl<'b, 'a, 'd> Pending<'a, 'b, 'd> {
     pub(in crate::state::channel::methods) const fn new(
-        state: &'a mut entry::Pending<'b, 'd>,
+        state: &'a mut entries::Pending<'b, 'd>,
     ) -> Self {
         Self { state }
     }
 
-    pub(in crate::state::channel) fn outbound(self) -> &'a entry::Outbound<'b, 'd> {
+    pub(in crate::state::channel) fn outbound(self) -> &'a entries::Outbound<'b, 'd> {
         &self.state.outbound
     }
 
     pub(crate) fn commit(self) -> Effect {
         self.state.sent = true;
-        if matches!(self.state.outbound, entry::Outbound::Close) {
+        if matches!(self.state.outbound, entries::Outbound::Close) {
             Effect::Closing
         } else {
             Effect::Sent

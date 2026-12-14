@@ -1,3 +1,5 @@
+use dope_amqp091::message::ack;
+
 use crate::common::amqp::io::{Read, Write};
 
 use crate::common::amqp::wire::Frame;
@@ -79,16 +81,28 @@ impl Method {
         Self::try_from(Frame::read(source)?)
     }
 
+    pub fn receive(
+        source: &mut impl Read,
+        channel: u16,
+        class: u16,
+        method: u16,
+    ) -> Result<Self, Error> {
+        let frame = Self::read(source)?;
+        frame.check(channel, class, method)?;
+        Ok(frame)
+    }
+
+    pub fn declared(sink: &mut impl Write, channel: u16, name: &str) -> Result<(), Error> {
+        let len = u8::try_from(name.len()).map_err(Error::Length)?;
+        Self::write_parts(sink, channel, 50, 11, &[&[len], name.as_bytes(), &[0; 8]])
+    }
+
     pub const fn channel(&self) -> u16 {
         self.0
     }
 
     pub fn payload(&self) -> &[u8] {
         &self.1
-    }
-
-    pub fn arguments(&self) -> &[u8] {
-        &self.1[4..]
     }
 
     pub fn class(&self) -> u16 {
@@ -108,6 +122,62 @@ impl Method {
         } else {
             Err(Error::route(expected, actual))
         }
+    }
+
+    pub fn check_cancel(&self, channel: u16, tag: &str) -> Result<(), Error> {
+        self.check(channel, 60, 30)?;
+        let (actual, offset) = wire::short(&self.1, 4)?;
+        wire::check(actual.as_bytes(), tag.as_bytes())?;
+        let flag = self.1.get(offset).ok_or(Error::Truncated {
+            offset,
+            length: self.1.len(),
+        })?;
+        wire::check(&[*flag], &[0])
+    }
+
+    pub fn consumer(&self, channel: u16, tag: &str) -> Result<(), Error> {
+        self.check(channel, 60, 20)?;
+        let (_, offset) = wire::short(&self.1, 6)?;
+        let (actual, _) = wire::short(&self.1, offset)?;
+        wire::check(actual.as_bytes(), tag.as_bytes())
+    }
+
+    pub fn bind(&self, queue: &str, route: &str) -> Result<(), Error> {
+        self.check(1, 50, 20)?;
+        let (actual, offset) = wire::short(&self.1, 6)?;
+        wire::check(actual.as_bytes(), queue.as_bytes())?;
+        let (_, offset) = wire::short(&self.1, offset)?;
+        let (actual, _) = wire::short(&self.1, offset)?;
+        wire::check(actual.as_bytes(), route.as_bytes())?;
+        Ok(())
+    }
+
+    pub fn consume(&self, queue: &str, tag: &str) -> Result<(), Error> {
+        self.check(1, 60, 20)?;
+        let (actual, offset) = wire::short(&self.1, 6)?;
+        wire::check(actual.as_bytes(), queue.as_bytes())?;
+        let (actual, _) = wire::short(&self.1, offset)?;
+        wire::check(actual.as_bytes(), tag.as_bytes())?;
+        Ok(())
+    }
+
+    pub fn consume_ack<M: ack::Mode>(
+        &self,
+        channel: u16,
+        queue: &str,
+        tag: &str,
+    ) -> Result<(), Error> {
+        self.check(channel, 60, 20)?;
+        let (actual, offset) = wire::short(&self.1, 6)?;
+        wire::check(actual.as_bytes(), queue.as_bytes())?;
+        let (actual, offset) = wire::short(&self.1, offset)?;
+        wire::check(actual.as_bytes(), tag.as_bytes())?;
+        let flags = self.1.get(offset).ok_or(Error::Truncated {
+            offset,
+            length: self.1.len(),
+        })?;
+        let expected = if M::NO_ACK { 0b10 } else { 0 };
+        wire::check(&[*flags], &[expected])
     }
 }
 

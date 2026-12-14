@@ -2,9 +2,9 @@ use std::{cell, mem, num, ops::ControlFlow};
 
 use codec::staging::Buffered;
 use dope::manifold::client::session::codec;
-use o3::buffer;
-use o3::buffer::resident::staging;
+use o3::buffer::resident::{Budget, Payer, staging};
 
+use crate::protocol::method;
 use crate::protocol::wire::Write;
 
 pub(crate) struct Type;
@@ -62,6 +62,8 @@ pub enum Kind {
     Body(Channel),
 }
 
+type Parsed = (num::NonZero<usize>, Result<Option<Kind>, Fault>);
+
 pub struct Codec {
     max: cell::Cell<u32>,
 }
@@ -77,10 +79,7 @@ impl Codec {
         self.max.set(max);
     }
 
-    pub fn read(
-        &self,
-        bytes: &[u8],
-    ) -> ControlFlow<usize, (num::NonZero<usize>, Result<Option<Kind>, Fault>)> {
+    pub fn read(&self, bytes: &[u8]) -> ControlFlow<usize, Parsed> {
         let Some(header) = bytes.first_chunk::<HEADER_LEN>() else {
             return ControlFlow::Break(HEADER_LEN);
         };
@@ -150,7 +149,7 @@ impl Codec {
 
 impl codec::Codec for Codec {
     type Staging = Buffered;
-    type State<'d> = ();
+    type State<'d, P: Payer> = ();
     type Storage<S> = S;
 
     fn staging(&self) -> Result<staging::Plan, staging::Error> {
@@ -159,23 +158,14 @@ impl codec::Codec for Codec {
         staging::Plan::new(limit.min(WARM), limit)
     }
 
-    fn state<'d>(&self, _: o3::buffer::resident::Budget<'d>) {}
-
-    fn storage<'d, S>(&self, source: S, _: &()) -> S {
-        source
-    }
-
-    fn source<S: buffer::raw::Source>(storage: &S) -> &S {
-        storage
-    }
-
-    fn edit<S>(storage: &mut S) -> codec::storage::Edit<'_, S> {
-        codec::storage::Edit::new(storage)
+    fn input<'d, S, P: Payer>(&self, source: S, _: Budget<'d, P>) -> (S, ()) {
+        (source, ())
     }
 }
 
 pub(crate) struct Encoder<'a, S: ?Sized> {
-    out: &'a mut S,
+    pub(crate) out: &'a mut S,
+    head: usize,
 }
 
 #[repr(transparent)]
@@ -203,62 +193,50 @@ impl<'a> Body<'a> {
     }
 }
 
-impl<'a, S: Write + ?Sized> Encoder<'a, S> {
-    pub(crate) fn new(out: &'a mut S) -> Self {
-        Self { out }
-    }
-
-    pub(crate) fn body(self, channel: u16, payload: Payload<'_>) {
-        let out = self.out;
-        out.push(Type::BODY);
-        out.extend(&channel.to_be_bytes());
-        out.extend(&(payload.0.len() as u32).to_be_bytes());
-        out.extend(payload.0);
-        out.push(Type::END);
-    }
-
-    pub(crate) fn heartbeat(self) {
-        self.out
-            .extend(&[Type::HEARTBEAT, 0, 0, 0, 0, 0, 0, Type::END]);
-    }
-
-    pub(crate) fn preface(self) {
-        self.out.extend(&PREFACE);
-    }
+pub(crate) fn body<S: Write + ?Sized>(out: &mut S, channel: u16, payload: Payload<'_>) {
+    out.push(Type::BODY);
+    out.extend(&channel.to_be_bytes());
+    out.extend(&(payload.0.len() as u32).to_be_bytes());
+    out.extend(payload.0);
+    out.push(Type::END);
 }
 
-impl<S: Write + AsMut<[u8]> + ?Sized> Encoder<'_, S> {
-    pub(crate) fn method_with<R, F: FnOnce(&mut S) -> R>(
-        self,
-        channel: u16,
-        id: [u8; 4],
-        args: F,
-    ) -> R {
-        self.write(Type::METHOD, channel, |out| {
-            out.extend(&id);
-            args(out)
-        })
+pub(crate) fn heartbeat<S: Write + ?Sized>(out: &mut S) {
+    out.extend(&[Type::HEARTBEAT, 0, 0, 0, 0, 0, 0, Type::END]);
+}
+
+pub(crate) fn preface<S: Write + ?Sized>(out: &mut S) {
+    out.extend(&PREFACE);
+}
+
+impl<'a, S: Write + ?Sized> Encoder<'a, S> {
+    pub(crate) fn method(out: &'a mut S, id: method::Id) -> Self {
+        let frame = Self::new(out);
+        frame.out.extend(&id.bytes());
+        frame
     }
 
-    pub(crate) fn write<R, F: FnOnce(&mut S) -> R>(self, kind: u8, channel: u16, body: F) -> R {
-        let out = self.out;
+    pub(crate) fn new(out: &'a mut S) -> Self {
         let head = out.len();
         for _ in 0..HEADER_LEN {
             out.push(0);
         }
-        let start = out.len();
-        let value = body(out);
+        Self { out, head }
+    }
+}
+
+impl<S: Write + AsMut<[u8]> + ?Sized> Encoder<'_, S> {
+    pub(crate) fn finish(self, kind: u8, channel: u16) {
+        let Self { out, head } = self;
         if out.status().is_err() {
-            return value;
+            return;
         }
-        let len = (out.len() - start) as u32;
-        let slice = out.as_mut();
-        let header = &mut slice[head..head + HEADER_LEN];
+        let len = (out.len() - head - HEADER_LEN) as u32;
+        let header = &mut out.as_mut()[head..head + HEADER_LEN];
         header[0] = kind;
         header[1..3].copy_from_slice(&channel.to_be_bytes());
         header[3..7].copy_from_slice(&len.to_be_bytes());
         out.push(Type::END);
-        value
     }
 }
 

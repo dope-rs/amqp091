@@ -6,7 +6,7 @@ use crate::state::channel::cancel::lanes;
 use crate::state::channel::{consumer, methods, publish};
 use crate::state::channels;
 
-pub trait Lane<'d, const ID: u8>: Copy {
+pub(crate) trait Lane<'d, const ID: u8>: Copy {
     type Identity: Copy + Into<num::NonZero<u64>>;
 
     const KIND: lanes::Kind;

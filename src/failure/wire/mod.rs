@@ -2,10 +2,10 @@ use std::{mem, num};
 
 use o3::buffer::pool;
 use o3::buffer::write::consume;
-use o3::depot::index::bitmap;
+use o3::depot::Bounds;
 use o3::mem::rc;
 
-use crate::protocol::method;
+use crate::protocol::{Mode, method};
 
 mod capacity;
 mod config;
@@ -86,6 +86,7 @@ pub enum ConnMethod {
     CloseOk,
     Blocked,
     Unblocked,
+    UpdateOk,
 }
 
 #[repr(u8)]
@@ -110,7 +111,7 @@ pub enum ChanPhase {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Replay {
-    Confirm,
+    Select,
     Qos,
     Exchange,
     Queue,
@@ -133,9 +134,6 @@ pub enum Fault {
     Reserved {
         method: method::Id,
         actual: usize,
-    },
-    GetUnsolicited {
-        actual: method::Kind,
     },
     ContentInterrupted,
     ContentClass {
@@ -201,15 +199,6 @@ pub enum Fault {
     Consumer {
         expected: Consumer,
         actual: Consumer,
-    },
-    ConsumerOwner,
-    ConsumerExpired {
-        expected: num::NonZero<u64>,
-        actual: Option<num::NonZero<u64>>,
-    },
-    ConsumerLease {
-        expected: num::NonZero<u64>,
-        actual: num::NonZero<u64>,
     },
     Response {
         expected: method::Kind,
@@ -289,6 +278,10 @@ pub enum Fault {
         channel: u16,
         identity: num::NonZero<u64>,
     },
+    Mode {
+        active: Mode,
+        requested: Mode,
+    },
     ConfirmPublishDisabled,
     ConfirmPublishRequired,
     ConfirmAckDisabled {
@@ -323,7 +316,7 @@ pub enum Fault {
         channel: u16,
     },
     ChannelZero,
-    ChannelBounds(bitmap::Error),
+    ChannelBounds(Bounds),
     ChannelMax {
         channel: u16,
         max: u16,

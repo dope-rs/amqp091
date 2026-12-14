@@ -1,92 +1,72 @@
 use std::num;
 
-use hold::scope;
-use o3::buffer;
-use o3::buffer::{hold, resident};
+use o3::buffer::{
+    hold, resident,
+    storage::{Shared, text::packed},
+};
 
+use crate::failure;
 use crate::message::field::view;
 use crate::message::property::{Properties, Text};
 
-pub(crate) struct Source<'input, 'd> {
-    bytes: &'input [u8],
-    budget: &'input resident::Budget<'d>,
-}
-
 pub(crate) enum State<'input, 'd> {
-    Empty(Properties<resident::Shared<'d>, view::TableSpan>),
-    Resident(Admission<'input, 'd>),
+    Empty(Properties<Shared<resident::State<'d>>, view::TableSpan>),
+    Resident(Source<'input, 'd>),
 }
 
-pub(crate) struct Admission<'input, 'd> {
-    properties: Properties<Source<'input, 'd>, view::TableSpan>,
+pub(crate) struct Source<'input, 'd> {
+    props: Properties<&'input [u8], view::TableSpan>,
+    budget: resident::Budget<'d>,
     demand: num::NonZero<usize>,
 }
 
-impl<'input, 'd> Source<'input, 'd> {
-    pub(crate) fn new<R: buffer::Cursor + 'input>(source: scope::Deferred<'input, 'd, R>) -> Self {
-        Self {
-            bytes: source.as_slice(),
-            budget: source.budget(),
-        }
-    }
-
-    fn try_compact(self) -> Result<resident::Shared<'d>, hold::Error> {
-        resident::Exact::try_copy(self.budget, self.bytes)
-            .map(resident::Exact::into_shared)
-            .map_err(hold::Error::Resident)
-    }
-}
-
-impl AsRef<[u8]> for Source<'_, '_> {
-    fn as_ref(&self) -> &[u8] {
-        self.bytes
-    }
-}
-
-impl<'input, 'd> Properties<Source<'input, 'd>, view::TableSpan> {
-    pub(crate) fn into_state(self) -> State<'input, 'd> {
-        match num::NonZero::<usize>::new(self.text.bytes.bytes.len()) {
-            Some(demand)
-                if self.headers.is_some() || self.text.keys.iter().any(|key| key.is_some()) =>
-            {
-                State::Resident(Admission {
-                    properties: self,
-                    demand,
-                })
-            }
-            _ => State::Empty(Properties {
-                text: Text::new(resident::Shared::new(), self.text.keys),
-                headers: self.headers,
-                delivery_mode: self.delivery_mode,
-                priority: self.priority,
-                timestamp: self.timestamp,
-            }),
+impl<'input, 'd> State<'input, 'd> {
+    pub(crate) fn try_new(
+        flags: u16,
+        bytes: &'input [u8],
+        budget: resident::Budget<'d>,
+    ) -> Result<Self, failure::Error> {
+        let props = Properties::decode(flags, bytes)?;
+        let scalar =
+            Properties::FLAG_DELIVERY_MODE | Properties::FLAG_PRIORITY | Properties::FLAG_TIMESTAMP;
+        if flags & !scalar != 0
+            && let Some(demand) = num::NonZero::new(bytes.len())
+        {
+            Ok(Self::Resident(Source {
+                props,
+                budget,
+                demand,
+            }))
+        } else {
+            Ok(Self::Empty(Properties {
+                text: Text(packed::Records::new(Shared::<resident::State<'_>>::new())),
+                delivery_mode: props.delivery_mode,
+                priority: props.priority,
+                timestamp: props.timestamp,
+            }))
         }
     }
 }
 
-impl<'input, 'd> Admission<'input, 'd> {
+impl<'d> Source<'_, 'd> {
     pub(crate) const fn demand(&self) -> num::NonZero<usize> {
         self.demand
     }
 
     pub(crate) fn try_compact(
         self,
-    ) -> Result<Properties<resident::Shared<'d>, view::TableSpan>, hold::Error> {
-        let Properties {
-            text,
-            headers,
-            delivery_mode: mode,
-            priority,
-            timestamp: time,
-        } = self.properties;
-        let (text, keys) = text.into_parts();
+    ) -> Result<Properties<Shared<resident::State<'d>>, view::TableSpan>, hold::Error> {
+        let text = self
+            .props
+            .text
+            .0
+            .try_copy(self.budget)
+            .map_err(hold::Error::Resident)?;
         Ok(Properties {
-            text: Text::new(text.try_compact()?, keys),
-            headers,
-            delivery_mode: mode,
-            priority,
-            timestamp: time,
+            text: Text(text),
+            delivery_mode: self.props.delivery_mode,
+            priority: self.props.priority,
+            timestamp: self.props.timestamp,
         })
     }
 }

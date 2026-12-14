@@ -2,15 +2,16 @@
 
 use std::mem;
 
+use crate::protocol::method::Op;
 use crate::service;
 
-mod core;
+mod gate;
+use gate::Gate;
 mod handle;
-mod poll;
 
 pub use handle::Handle;
-pub use poll::Poll;
-mod step;
+mod wait;
+use wait::Wait;
 
 pub mod channel;
 pub mod conn;
@@ -21,52 +22,41 @@ pub mod publish;
 /// One-pointer entry capability for the adapter surface.
 ///
 /// Pre-encoded frames are not exposed, and the driver lifetime cannot be widened.
+#[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Adapter<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> {
-    core: core::Core<'o, 'r, 'c, 'b, 'd, ID>,
+    core: &'o crate::service::Domain<'r, 'c, 'b, 'd, ID>,
 }
 
-impl<const ID: u8> Copy for Adapter<'_, '_, '_, '_, '_, ID> {}
-
-impl<const ID: u8> Clone for Adapter<'_, '_, '_, '_, '_, ID> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> Adapter<'o, 'r, 'c, 'b, 'd, ID> {
+impl<'o, 'r, 'c, 'b, 'd, const ID: u8> Adapter<'o, 'r, 'c, 'b, 'd, ID> {
     pub const fn new(port: &'o service::Port<'r, 'c, 'b, 'd, ID>) -> Self {
         Self {
-            core: core::Core::new(port),
+            core: port.domain(),
         }
     }
 
     pub const fn connection(self) -> conn::Connection<'o, 'r, 'c, 'b, 'd, ID> {
-        conn::Connection::new(self.core.project())
+        conn::Connection::new(self.core)
     }
 
     pub const fn channels(self) -> channel::Channels<'o, 'r, 'c, 'b, 'd, ID> {
-        channel::Channels::new(self.core.project())
+        channel::Channels::new(self.core)
     }
 
-    pub const fn methods(self) -> method::Methods<'o, 'r, 'c, 'b, 'd, ID> {
-        method::Methods::new(self.core.project())
-    }
-
-    pub const fn consumers(self) -> consumer::Consumers<'o, 'r, 'c, 'b, 'd, ID> {
-        consumer::Consumers::new(self.core.project())
+    pub fn call<M: Op<'d, ID>, A: conn::Scope<'d, ID>>(
+        self,
+        scope: A,
+        lease: channel::Lease<'c, 'd, ID>,
+        method: M,
+    ) -> method::Call<'o, 'r, 'c, 'b, 'd, ID, M, A> {
+        method::Call::new(self.core, scope, lease, method)
     }
 
     pub const fn publish(self) -> publish::Publish<'o, 'r, 'c, 'b, 'd, ID> {
-        publish::Publish::new(self.core.project())
+        publish::Publish::new(self.core)
     }
 }
 
-const _: () = assert!(
-    mem::size_of::<Adapter<'static, 'static, 'static, 'static, 'static, 0>>()
-        == mem::size_of::<usize>()
-);
-const _: () = assert!(
-    mem::align_of::<Adapter<'static, 'static, 'static, 'static, 'static, 0>>()
-        == mem::align_of::<usize>()
-);
+const _: () = assert!(mem::size_of::<Adapter<'_, '_, '_, '_, '_, 0>>() == mem::size_of::<usize>());
+const _: () =
+    assert!(mem::align_of::<Adapter<'_, '_, '_, '_, '_, 0>>() == mem::align_of::<usize>());

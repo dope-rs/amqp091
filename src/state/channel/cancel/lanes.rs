@@ -5,7 +5,7 @@ use crate::state::channel::{consumer, methods};
 #[derive(Clone, Copy)]
 pub(crate) enum Reservation {}
 #[derive(Clone, Copy)]
-pub enum Method {}
+pub(crate) enum Method {}
 #[derive(Clone, Copy)]
 pub(crate) enum Consumer {}
 #[derive(Clone, Copy)]
@@ -42,7 +42,7 @@ pub(crate) struct Slot<L> {
 }
 
 impl<L> Slot<L> {
-    pub(in crate::state::channel) const fn new(raw: u32) -> Self {
+    pub(crate) const fn new(raw: u32) -> Self {
         Self {
             raw,
             lane: marker::PhantomData,

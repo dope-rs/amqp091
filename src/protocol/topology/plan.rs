@@ -32,7 +32,6 @@ impl Plan {
         self.queue.slots
     }
 
-    #[inline(always)]
     pub(crate) fn try_new(cap: config::Topology) -> Result<Self, wire::Config> {
         Ok(Self {
             exchange: Set::try_new(cap.exchange_cap(), wire::Limit::Exchange)?,

@@ -44,7 +44,7 @@ pub(super) enum Kind {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub(in crate::service::content) enum Entry {
+pub(crate) enum Entry {
     Delivery,
     Returned,
 }
@@ -61,14 +61,14 @@ impl Entry {
 impl Kind {
     pub(super) const COUNT: usize = Self::Fragment as usize + 1;
 
-    pub(super) const fn index(self) -> bounded::U32<0, { Self::COUNT as u32 - 1 }> {
+    pub(super) const fn index(self) -> bounded::raw::U32<0, { Self::COUNT as u32 - 1 }> {
         match self {
-            Self::Delivery => bounded::U32::exact::<0>(),
-            Self::Returned => bounded::U32::exact::<1>(),
-            Self::Body => bounded::U32::exact::<2>(),
-            Self::Resident => bounded::U32::exact::<3>(),
-            Self::Staging => bounded::U32::exact::<4>(),
-            Self::Fragment => bounded::U32::exact::<5>(),
+            Self::Delivery => bounded::raw::U32::exact::<0>(),
+            Self::Returned => bounded::raw::U32::exact::<1>(),
+            Self::Body => bounded::raw::U32::exact::<2>(),
+            Self::Resident => bounded::raw::U32::exact::<3>(),
+            Self::Staging => bounded::raw::U32::exact::<4>(),
+            Self::Fragment => bounded::raw::U32::exact::<5>(),
         }
     }
 }

@@ -1,8 +1,5 @@
 use std::mem;
 
-use o3::depot::arena::pool::recycle::release;
-
-use crate::service::content::entry;
 use crate::service::content::wait::core::Store;
 use crate::service::content::wait::release::Release;
 
@@ -14,18 +11,11 @@ impl<'b, 'd> Wake<'b, 'd> {
         Self(store)
     }
 
-    pub(in crate::service::content) fn complete(
-        &self,
-        body: usize,
-        fragments: u32,
-        resident: bool,
-    ) {
-        self.0.complete(body, fragments, resident);
+    pub(in crate::service::content) fn complete(&self, body: usize, parts: u32, resident: bool) {
+        self.0.complete(body, parts, resident);
     }
-}
 
-impl<'c, 'b: 'c, 'd: 'c> release::Context<'c, entry::Entry<'b, 'd>> for Wake<'b, 'd> {
-    fn released(&self, release: Release) {
+    pub(in crate::service::content) fn released(&self, release: Release) {
         self.0.released(release);
     }
 }

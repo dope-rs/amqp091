@@ -6,7 +6,7 @@ pub(super) fn write<const N: usize>(
 ) -> Result<(), Error> {
     let mut first = 0;
     while first < N {
-        let mut written = sink.write_vectored(&parts[first..])?;
+        let mut written = sink.writev(&parts[first..])?;
         if written == 0 {
             return Err(Error::WriteZero);
         }

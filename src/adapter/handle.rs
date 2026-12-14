@@ -2,7 +2,7 @@ use dope::core::client;
 
 use crate::adapter;
 
-pub struct Handle<'app, 'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'app + 'b, B: ?Sized, const ID: u8> {
+pub struct Handle<'app, 'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, B: ?Sized, const ID: u8> {
     adapter: adapter::Adapter<'o, 'r, 'c, 'b, 'd, ID>,
     bound: client::Bound<'app, 'd, B>,
 }
@@ -15,9 +15,7 @@ impl<B: ?Sized, const ID: u8> Clone for Handle<'_, '_, '_, '_, '_, '_, B, ID> {
     }
 }
 
-impl<'o: 'app, 'r: 'o, 'c: 'r, 'b: 'c, 'app, 'd: 'app + 'b, B: ?Sized, const ID: u8>
-    Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID>
-{
+impl<'o, 'r, 'c, 'b, 'app, 'd, B: ?Sized, const ID: u8> Handle<'app, 'o, 'r, 'c, 'b, 'd, B, ID> {
     pub(crate) const fn new(
         adapter: adapter::Adapter<'o, 'r, 'c, 'b, 'd, ID>,
         bound: client::Bound<'app, 'd, B>,

@@ -8,9 +8,10 @@ pub enum Error<'c, 'b: 'c, 'd: 'b, const ID: u8> {
     SourceUnavailable(failure::Runtime<'c, 'b, 'd, ID>),
     /// The source was active, but frame admission failed.
     Failed(failure::Runtime<'c, 'b, 'd, ID>),
+    Uncertain(failure::Runtime<'c, 'b, 'd, ID>),
 }
 
-impl<'c, 'b: 'c, 'd: 'b, const ID: u8> Error<'c, 'b, 'd, ID> {
+impl<'c, 'b, 'd, const ID: u8> Error<'c, 'b, 'd, ID> {
     pub(super) fn from_runtime(error: failure::Runtime<'c, 'b, 'd, ID>) -> Self {
         match error {
             failure::Runtime::Terminal(_)

@@ -17,23 +17,23 @@ impl<'c, 'b, 'd, const ID: u8> Runtime<'c, 'b, 'd, ID> {
     }
 
     pub fn error(&self) -> &failure::Error<resident::Short<'b, 'd>> {
-        match self {
-            Self::Local(error) => error,
-            Self::Terminal(cause) => cause.error(),
-        }
+        self
     }
 }
 
-impl<'c, 'b, 'd, const ID: u8> From<failure::Error> for Runtime<'c, 'b, 'd, ID> {
+impl<const ID: u8> From<failure::Error> for Runtime<'_, '_, '_, ID> {
     fn from(error: failure::Error) -> Self {
         Self::Local(error.into())
     }
 }
 
-impl<'c, 'b, 'd, const ID: u8> ops::Deref for Runtime<'c, 'b, 'd, ID> {
+impl<'b, 'd, const ID: u8> ops::Deref for Runtime<'_, 'b, 'd, ID> {
     type Target = failure::Error<resident::Short<'b, 'd>>;
 
     fn deref(&self) -> &Self::Target {
-        self.error()
+        match self {
+            Self::Local(error) => error,
+            Self::Terminal(cause) => cause.error(),
+        }
     }
 }

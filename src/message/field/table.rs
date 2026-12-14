@@ -1,6 +1,6 @@
 use std::{num, slice};
 
-use o3::alloc::VecExt as _;
+use o3::alloc;
 
 use crate::failure;
 use crate::failure::wire::{Allocation, Encoding};
@@ -46,8 +46,8 @@ impl Table {
                 let total = field::sum(Encoding::FieldTable, self.encoded_len, new_len)?;
                 if self.entries.len() == self.entries.capacity() {
                     let grow = self.entries.capacity().max(1);
-                    self.entries
-                        .try_grow(grow)
+                    alloc::Global
+                        .try_grow(&mut self.entries, grow)
                         .map_err(|error| failure::Error::Allocation {
                             target: Allocation::FieldTable,
                             error,

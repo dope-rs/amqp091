@@ -1,152 +1,134 @@
 use std::task::Poll;
 
-use dope::core::driver::route::KeyTag;
 use dope::core::driver::schedule::app;
 use dope::manifold::client::close;
-use dope::manifold::service::bindings::endpoint::State;
-use o3::base::cell::{local, region};
+use o3::base::cell::region;
 use o3::depot::arena::slab::key;
 
 use crate::adapter::channel;
-use crate::service::cancel::Signal;
-use crate::service::logic::session::SessionOps as _;
+use crate::service::cancel::Registry;
 use crate::state::channel::cancel::Outcome;
-use crate::state::channel::{consumer, methods};
-use crate::state::{channels, epoch};
+use crate::state::channel::cancel::lanes;
+use crate::state::channel::methods;
 use crate::{failure, service};
 
-enum Action<'d, const ID: u8> {
-    Collect(channels::Lease<'d, ID>),
-    RetireConsumer(channels::Lease<'d, ID>, consumer::Key),
-    CloseAbandonedOpen(channels::Lease<'d, ID>),
-    Fail(epoch::Id<'d, ID>, failure::Error),
-}
-
-pub(super) fn run<'turn, 'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>(
-    endpoint: &mut State<
-        'o,
-        'd,
-        service::Port<'r, 'c, 'b, 'd, ID>,
-        service::Logic<'o, 'd, ID>,
-        KeyTag<ID>,
-        1,
-    >,
-    work: app::Work<'turn, 'd>,
+pub(super) fn run<'d, const ID: u8>(
+    endpoint: &mut service::Logic<'_, '_, '_, '_, 'd, ID>,
+    work: app::Work<'_, 'd>,
     region: &mut region::Token<region::Identity<'d>>,
 ) {
-    loop {
-        let target = endpoint.with_shared(region, |shared| {
-            if shared.connection.input.is_ready() {
-                shared.connection.lifecycle.status().epoch()
-            } else {
-                None
-            }
-        });
-        let cancellations = &endpoint.port().coordination().cancellations;
+    'turn: loop {
+        let shared = endpoint.shared(region);
+        let target = if shared.connection.input.is_ready() {
+            shared.connection.lifecycle.status().epoch()
+        } else {
+            None
+        };
+        let cancels = &endpoint.port().coordination.cancellations;
         let Some(work) = work.lease() else {
-            if target.is_some() && cancellations.has_control() {
+            if target.is_some() && cancels.has_control() {
                 work.defer();
             }
             return;
         };
-        let Some(signal) = cancellations.pop(target.is_some()) else {
-            return;
-        };
-        let _turn = work.commit();
-        let (lease, kind, id) = match signal {
-            Signal::Cancel {
-                lease,
-                kind,
-                identity,
-            } => (lease, kind, identity),
-            Signal::Control(retry) => {
-                let Some(target) = target else {
-                    unreachable!("control");
-                };
+        let mut kind = cancels.cursor.get();
+        let mut left = lanes::Kind::COUNT;
+        let (lease, kind, id) = loop {
+            if kind == lanes::Kind::Control
+                && let Some(target) = target
+                && let Some(retry) = cancels.control()
+            {
+                cancels.cursor.set(Registry::<ID>::advance(kind));
+                let _turn = work.commit();
                 let lease = retry.lease();
-                let result = {
-                    let next = endpoint.with_shared(region, |shared| {
-                        shared
-                            .routes
-                            .project(lease, |view| {
-                                view.channel.method_state().methods.next::<false>().1
-                            })
-                            .flatten()
-                    });
-                    match next {
-                        Some(next) => endpoint
-                            .port()
-                            .control()
-                            .write(target, lease)
-                            .send(local::Access::new(region), next),
-                        None => Ok(Poll::Ready(())),
-                    }
+                let next = endpoint
+                    .shared(region)
+                    .routes
+                    .project(lease)
+                    .and_then(|view| view.channel.method_state().methods.next::<false>().1);
+                let result = match next {
+                    Some(next) => endpoint.port().send_control(region, target, lease, next),
+                    None => Ok(Poll::Ready(())),
                 };
                 match result {
                     Ok(Poll::Pending) => return,
                     Ok(Poll::Ready(())) => retry.complete(),
                     Err(cause) => {
                         retry.complete();
-                        endpoint
-                            .port()
-                            .fail(local::Access::new(region), target, cause);
+                        endpoint.port().fail(region, target, cause);
                     }
                 }
-                continue;
+                continue 'turn;
+            }
+            let next = match kind {
+                lanes::Kind::Control => None,
+                kind => cancels.next(kind),
+            };
+            if let Some(active) = next {
+                cancels.cursor.set(Registry::<ID>::advance(kind));
+                break (active.lease, kind, active.identity);
+            }
+            kind = Registry::<ID>::advance(kind);
+            left -= 1;
+            if left == 0 {
+                return;
             }
         };
-        let action = endpoint.with_shared(region, |shared| {
-            let (index, out) = shared
-                .routes
-                .project(lease, |view| {
-                    view.channel
-                        .cancel()
-                        .reap(kind, id)
-                        .map(|out| (view.index.lane(), out))
-                })
-                .flatten()?;
-            if matches!(&out, Outcome::Method(_)) {
-                endpoint.port().admission().wake_channel(index);
+        let _turn = work.commit();
+        let shared = endpoint.shared(region);
+        let Some(view) = shared.routes.project(lease) else {
+            continue;
+        };
+        let Some(out) = view.channel.cancel().reap(kind, id) else {
+            continue;
+        };
+        if matches!(&out, Outcome::Method(_)) {
+            endpoint.port().admission().wake_channel(view.lane);
+        }
+        let ready = shared.connection.lifecycle.status().ready();
+        match out {
+            Outcome::Method(Err(failure::Error::Method(cause)))
+                if matches!(
+                    cause.error(),
+                    key::Observation::Free { .. }
+                        | key::Observation::Generation { .. }
+                        | key::Observation::Retired { .. }
+                ) =>
+            {
+                shared.routes.collect(lease);
             }
-            let ready = shared.connection.lifecycle.status().ready();
-            let (action, ctrl) = match out {
-                Outcome::Method(Err(failure::Error::Method(cause)))
-                    if matches!(
-                        cause.error(),
-                        key::Observation::Free { .. }
-                            | key::Observation::Generation { .. }
-                            | key::Observation::Retired { .. }
-                    ) =>
+            Outcome::Method(Err(error)) => match ready {
+                Some(target) => endpoint.port().fail(region, target, error),
+                None => shared.routes.collect(lease),
+            },
+            Outcome::Method(Ok(result)) => {
+                if let Some((next, target)) = result.control.zip(ready)
+                    && let Err(cause) = endpoint.port().send_control(region, target, lease, next)
                 {
-                    (Action::Collect(lease), None)
+                    endpoint.port().fail(region, target, cause);
+                    continue;
                 }
-                Outcome::Method(Err(error)) => {
-                    let Some(target) = ready else {
-                        return Some((Action::Collect(lease), None));
-                    };
-                    (Action::Fail(target, error), None)
+                match result.action {
+                    methods::DetachAction::RetireConsumer(key) => {
+                        endpoint
+                            .port()
+                            .retire(region, channel::Lease::from_raw(lease), key);
+                    }
+                    methods::DetachAction::CloseAbandonedOpen => {
+                        endpoint
+                            .port()
+                            .close(region, channel::Lease::from_raw(lease));
+                    }
+                    methods::DetachAction::None => endpoint.shared(region).routes.collect(lease),
                 }
-                Outcome::Method(Ok(result)) => {
-                    let ctrl = result
-                        .control
-                        .zip(ready)
-                        .map(|(method, target)| (target, lease, method));
-                    let action = match result.action {
-                        methods::DetachAction::RetireConsumer(key) => {
-                            Action::RetireConsumer(lease, key)
-                        }
-                        methods::DetachAction::CloseAbandonedOpen => {
-                            Action::CloseAbandonedOpen(lease)
-                        }
-                        methods::DetachAction::None => Action::Collect(lease),
-                    };
-                    (action, ctrl)
-                }
-                Outcome::Consumer(key) => (Action::RetireConsumer(lease, key), None),
-                Outcome::Publish => {
-                    let Some(target) = ready else {
-                        return Some((Action::Collect(lease), None));
-                    };
+            }
+            Outcome::Consumer(key) => {
+                endpoint
+                    .port()
+                    .retire(region, channel::Lease::from_raw(lease), key);
+            }
+            Outcome::Publish => match ready {
+                Some(target) => {
                     let retire = shared.retire(
                         target,
                         failure::Reason::Local(close::LocalOrigin::OperationCancelled),
@@ -155,53 +137,11 @@ pub(super) fn run<'turn, 'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>(
                         .port()
                         .transport
                         .close(target, retire.abort(close::Reason::Protocol));
-                    endpoint.port().coordination().waiters().wake_all();
-                    return None;
+                    endpoint.port().coordination.waiters().wake_all();
                 }
-                Outcome::Confirm | Outcome::Reservation => (Action::Collect(lease), None),
-            };
-            Some((action, ctrl))
-        });
-        let Some((action, next)) = action else {
-            continue;
-        };
-        if let Some((target, lease, next)) = next {
-            let result = endpoint
-                .port()
-                .control()
-                .write(target, lease)
-                .send(local::Access::new(region), next);
-            if let Err(cause) = result {
-                endpoint
-                    .port()
-                    .fail(local::Access::new(region), target, cause);
-                continue;
-            }
-        }
-        match action {
-            Action::Fail(target, error) => {
-                endpoint
-                    .port()
-                    .fail(local::Access::new(region), target, error);
-            }
-            Action::Collect(lease) => {
-                endpoint.with_shared(region, |shared| {
-                    shared.routes.collect(lease);
-                });
-            }
-            Action::RetireConsumer(lease, key) => {
-                endpoint.port().control().retire(
-                    local::Access::new(region),
-                    channel::Lease::from_raw(lease),
-                    key,
-                );
-            }
-            Action::CloseAbandonedOpen(lease) => {
-                endpoint
-                    .port()
-                    .control()
-                    .close(local::Access::new(region), channel::Lease::from_raw(lease));
-            }
+                None => shared.routes.collect(lease),
+            },
+            Outcome::Confirm | Outcome::Reservation => shared.routes.collect(lease),
         }
     }
 }

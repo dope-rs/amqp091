@@ -1,4 +1,6 @@
-use o3::depot::arena::pool::{Unique, shared};
+use o3::alloc;
+use o3::depot::arena::pool::{self, recycle, shared};
+use o3::depot::capacity;
 
 use crate::failure;
 use crate::protocol::wire::text::resident;
@@ -6,24 +8,32 @@ use crate::protocol::wire::text::resident;
 mod lease;
 mod outcome;
 mod payload;
-mod pool;
 mod state;
 
-pub(crate) use lease::Lease;
-pub(crate) use outcome::Outcome;
+pub use lease::Lease;
+pub use outcome::Outcome;
 pub(super) use payload::Payload;
-pub(crate) use pool::Pool;
 pub(crate) use state::State;
 
 #[repr(transparent)]
-pub(crate) struct Reservation<'c, 'b, 'd>(Unique<'c, shared::Resident<Payload<'b, 'd>>>);
+pub struct Pool<'b, 'd>(recycle::Store<shared::Resident<Payload<'b, 'd>>>);
 
-impl<'c, 'b, 'd> Reservation<'c, 'b, 'd> {
-    pub(super) const fn new(slot: Unique<'c, shared::Resident<Payload<'b, 'd>>>) -> Self {
-        Self(slot)
+impl<'b, 'd> Pool<'b, 'd> {
+    pub fn try_new(capacity: capacity::Count) -> Result<Self, alloc::Error> {
+        recycle::Store::try_new(capacity).map(Self)
     }
 
-    pub(crate) fn commit(
+    pub fn reserve(&self) -> Option<Reservation<'_, 'b, 'd>> {
+        let vacancy = self.0.vacancies().vacancy()?;
+        Some(Reservation(vacancy.reserve()))
+    }
+}
+
+#[repr(transparent)]
+pub struct Reservation<'c, 'b, 'd>(pool::raw::Unique<'c, shared::Resident<Payload<'b, 'd>>>);
+
+impl<'c, 'b, 'd> Reservation<'c, 'b, 'd> {
+    pub fn commit(
         self,
         version: u64,
         error: failure::Error<resident::Short<'b, 'd>>,

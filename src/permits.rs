@@ -2,8 +2,7 @@ use std::num;
 
 use dope::core::driver::schedule::app;
 use dope::core::driver::schedule::ready::wake::{self, queue};
-use dope::core::driver::{self};
-use o3::depot::queue::resident::{self, fifo};
+use o3::depot::{Bounds, queue::resident::fifo};
 
 use crate::failure::{self, wire};
 
@@ -22,6 +21,10 @@ impl Plan {
         };
         Ok(Self { capacity, lanes })
     }
+
+    pub(crate) const fn limits(self) -> (usize, num::NonZero<usize>) {
+        (self.capacity, self.lanes)
+    }
 }
 
 /// AMQP's semantic lane mapping over the driver-owned queued completion
@@ -30,39 +33,24 @@ impl Plan {
 #[repr(transparent)]
 pub(crate) struct Registry<'scope, 'd: 'scope>(queue::Queue<'d, fifo::Scope<'scope>>);
 
-impl<'d> Registry<'_, 'd> {
-    pub(crate) fn try_with<S, R>(
-        driver: driver::Reference<'d>,
-        plan: Plan,
-        source: S,
-        run: impl for<'scope> FnOnce(&'scope S, Registry<'scope, 'd>) -> R,
-    ) -> Result<R, resident::Error> {
-        queue::Queue::try_with(
-            driver,
-            plan.capacity,
-            plan.lanes,
-            // The source's borrow carries 'd, bounding the fresh queue scope by its driver.
-            (driver, source),
-            |(_, source), queue| run(source, Registry(queue)),
-        )
+impl<'scope, 'd> Registry<'scope, 'd> {
+    pub(crate) const fn new(queue: queue::Queue<'d, fifo::Scope<'scope>>) -> Self {
+        Self(queue)
     }
-}
 
-impl<'scope, 'd: 'scope> Registry<'scope, 'd> {
     pub(crate) fn try_index(
         &self,
         position: usize,
-    ) -> Result<fifo::Index<'scope>, resident::Bounds<num::NonZero<u32>>> {
+    ) -> Result<fifo::Index<'scope>, Bounds<usize, num::NonZero<u32>>> {
         self.0.try_index(position)
     }
 
     pub(crate) fn wait_credit<'target>(
         &'target self,
         slot: &mut queue::Registration<'target, 'd, fifo::Scope<'scope>>,
-        target: &wake::Waker<'d>,
+        target: &wake::Address<'d>,
     ) -> Result<(), failure::Error> {
-        self.0
-            .try_first(slot, target)
+        slot.try_first(&self.0, target)
             .map_err(queue::Error::from)
             .map_err(failure::Error::Queue)
     }
@@ -71,10 +59,9 @@ impl<'scope, 'd: 'scope> Registry<'scope, 'd> {
         &'target self,
         lane: fifo::Index<'scope>,
         slot: &mut queue::Registration<'target, 'd, fifo::Scope<'scope>>,
-        target: &wake::Waker<'d>,
+        target: &wake::Address<'d>,
     ) -> Result<(), failure::Error> {
-        self.0
-            .try_register(lane, slot, target)
+        slot.try_register(&self.0, lane, target)
             .map_err(queue::Error::from)
             .map_err(failure::Error::Queue)
     }

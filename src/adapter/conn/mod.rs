@@ -2,139 +2,180 @@ use std::{mem, task};
 
 use dope::core::driver::schedule::ready::wake;
 use dope::core::driver::schedule::ready::wake::fanout;
-use dope::manifold::client::close::LocalOrigin;
-use o3::base::cell::{local, region};
+use dope::manifold::client::close::{LocalOrigin, Reason};
+use o3::base::cell::region;
 
-use crate::adapter::core;
+use crate::RouteId;
+use crate::adapter::Gate;
 use crate::failure::terminal;
+use crate::protocol::method::conn::{CloseRef, UpdateSecret};
 use crate::state::conn::Change;
 use crate::state::conn::status::Status;
-use crate::state::epoch::Id;
 use crate::{failure, protocol, service};
 
-mod close;
+mod command;
 mod epoch;
 mod ready;
-mod start;
 mod view;
 
-pub use close::Close;
+pub use command::Command;
 pub use epoch::Epoch;
 pub use ready::Ready;
-pub use start::Start;
 pub use view::View;
 
-/// One-word connection capability root. It has projection authority only.
-#[repr(transparent)]
-pub struct Connection<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> {
-    core: core::Core<'o, 'r, 'c, 'b, 'd, ID, core::Conn>,
+pub trait Scope<'d, const ID: u8>: Copy {
+    type Wait<'o>: Default
+    where
+        'd: 'o;
+
+    fn poll<'o, 'r: 'o, 'c: 'r, 'b: 'c>(
+        self,
+        observe: Observe<'o, 'r, 'c, 'b, 'd, ID>,
+        wait: &mut Self::Wait<'o>,
+        access: &mut region::Token<region::Identity<'d>>,
+        wake: wake::Address<'d>,
+    ) -> task::Poll<Result<Ready<'d, ID>, failure::Runtime<'c, 'b, 'd, ID>>>
+    where
+        'd: 'b;
 }
 
-impl<const ID: u8> Copy for Connection<'_, '_, '_, '_, '_, ID> {}
+impl<'d, const ID: u8> Scope<'d, ID> for Ready<'d, ID> {
+    type Wait<'o>
+        = ()
+    where
+        'd: 'o;
 
-impl<const ID: u8> Clone for Connection<'_, '_, '_, '_, '_, ID> {
-    fn clone(&self) -> Self {
-        *self
+    fn poll<'o, 'r: 'o, 'c: 'r, 'b: 'c>(
+        self,
+        _: Observe<'o, 'r, 'c, 'b, 'd, ID>,
+        _: &mut (),
+        _: &mut region::Token<region::Identity<'d>>,
+        _: wake::Address<'d>,
+    ) -> task::Poll<Result<Ready<'d, ID>, failure::Runtime<'c, 'b, 'd, ID>>>
+    where
+        'd: 'b,
+    {
+        task::Poll::Ready(Ok(self))
     }
 }
 
-impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> Connection<'o, 'r, 'c, 'b, 'd, ID> {
-    pub(super) const fn new(core: core::Core<'o, 'r, 'c, 'b, 'd, ID, core::Conn>) -> Self {
+impl<'d, const ID: u8> Scope<'d, ID> for () {
+    type Wait<'o>
+        = fanout::Registration<'o, 'd>
+    where
+        'd: 'o;
+
+    fn poll<'o, 'r: 'o, 'c: 'r, 'b: 'c>(
+        self,
+        observe: Observe<'o, 'r, 'c, 'b, 'd, ID>,
+        wait: &mut Self::Wait<'o>,
+        access: &mut region::Token<region::Identity<'d>>,
+        wake: wake::Address<'d>,
+    ) -> task::Poll<Result<Ready<'d, ID>, failure::Runtime<'c, 'b, 'd, ID>>>
+    where
+        'd: 'b,
+    {
+        observe.poll_ready(access, wait, wake)
+    }
+}
+
+/// One-word connection capability root. It has projection authority only.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct Connection<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> {
+    core: &'o crate::service::Domain<'r, 'c, 'b, 'd, ID>,
+}
+
+impl<'o, 'r, 'c, 'b, 'd, const ID: u8> Connection<'o, 'r, 'c, 'b, 'd, ID> {
+    pub(super) const fn new(core: &'o crate::service::Domain<'r, 'c, 'b, 'd, ID>) -> Self {
         Self { core }
     }
 
     pub const fn observe(self) -> Observe<'o, 'r, 'c, 'b, 'd, ID> {
-        Observe {
-            core: self.core.project(),
-        }
+        Observe { core: self.core }
     }
 
     pub const fn control(self) -> Control<'o, 'r, 'c, 'b, 'd, ID> {
-        Control {
-            core: self.core.project(),
-        }
+        Control { core: self.core }
     }
 }
 
 /// Read-only connection authority.
+#[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Observe<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> {
-    pub(in crate::adapter) core: core::Core<'o, 'r, 'c, 'b, 'd, ID, core::Observe>,
+    pub(in crate::adapter) core: &'o crate::service::Domain<'r, 'c, 'b, 'd, ID>,
 }
 
-impl<const ID: u8> Copy for Observe<'_, '_, '_, '_, '_, ID> {}
-
-impl<const ID: u8> Clone for Observe<'_, '_, '_, '_, '_, ID> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> Observe<'o, 'r, 'c, 'b, 'd, ID> {
-    pub fn read<R>(
+impl<'o, 'r, 'c, 'b, 'd, const ID: u8> Observe<'o, 'r, 'c, 'b, 'd, ID> {
+    pub fn read<'a>(
         self,
-        access: local::Read<'_, region::Identity<'d>>,
-        f: impl for<'state> FnOnce(View<'state, 'r, 'c, 'b, 'd, ID>) -> R,
-    ) -> R {
-        self.core.shared().read(access, |state| f(View { state }))
+        access: &'a region::Token<region::Identity<'d>>,
+    ) -> View<'a, 'r, 'c, 'b, 'd, ID>
+    where
+        'o: 'a,
+    {
+        View {
+            state: access.borrow(&self.core.session),
+        }
     }
 
-    pub fn read_in<R>(
+    pub fn read_in<'a>(
         self,
-        access: local::Read<'_, region::Identity<'d>>,
+        access: &'a region::Token<region::Identity<'d>>,
         ready: Ready<'d, ID>,
-        f: impl for<'state> FnOnce(View<'state, 'r, 'c, 'b, 'd, ID>) -> R,
-    ) -> Result<R, failure::Runtime<'c, 'b, 'd, ID>> {
-        match core::Gate::new(self.core, ready).read(access, |state| f(View { state })) {
-            service::EpochAccess::Live(output) => Ok(output),
+    ) -> Result<View<'a, 'r, 'c, 'b, 'd, ID>, failure::Runtime<'c, 'b, 'd, ID>>
+    where
+        'o: 'a,
+    {
+        match Gate::new(self.core, ready).read(access) {
+            service::EpochAccess::Live(state) => Ok(View { state }),
             service::EpochAccess::Terminal(cause) => Err(cause.branded()),
             service::EpochAccess::Unknown => Err(failure::Runtime::from(failure::Error::Closed)),
         }
     }
 
     pub fn is_active(self, epoch: Epoch<'d, ID>) -> bool {
-        self.core.is_active(epoch.raw())
+        self.core.transport.is_active(epoch.raw())
     }
 
     pub fn negotiated(
         self,
-        access: local::Read<'_, region::Identity<'d>>,
+        access: &region::Token<region::Identity<'d>>,
         epoch: Epoch<'d, ID>,
     ) -> Result<protocol::Negotiated, failure::Runtime<'c, 'b, 'd, ID>> {
-        let active = self.core.is_active(epoch.raw());
-        self.core.shared().read(access, |state| {
-            if active {
-                Ok(state.connection.negotiated())
-            } else {
-                Err(state
-                    .connection
-                    .lifecycle
-                    .status()
-                    .terminal(epoch.raw())
-                    .map(terminal::Outcome::retain)
-                    .map_or(
-                        failure::Runtime::from(failure::Error::Closed),
-                        terminal::Outcome::branded,
-                    ))
-            }
-        })
+        let active = self.core.transport.is_active(epoch.raw());
+        let state = access.borrow(&self.core.session);
+        if active {
+            Ok(state.connection.negotiated())
+        } else {
+            Err(state
+                .connection
+                .lifecycle
+                .status()
+                .terminal(epoch.raw())
+                .map(terminal::Outcome::retain)
+                .map_or(
+                    failure::Runtime::from(failure::Error::Closed),
+                    terminal::Outcome::branded,
+                ))
+        }
     }
 
     pub fn poll_retired(
         self,
-        access: local::Access<'_, region::Identity<'d>>,
+        access: &mut region::Token<region::Identity<'d>>,
         target: Epoch<'d, ID>,
         wait: &mut fanout::Registration<'o, 'd>,
-        wake: wake::Waker<'d>,
+        wake: wake::Address<'d>,
     ) -> task::Poll<Result<(), failure::Runtime<'c, 'b, 'd, ID>>> {
-        let live = self.core.shared().read(access.read(), |state| {
-            state.connection.lifecycle.status().source() == Some(target.raw())
-        });
-        if !live || !self.core.is_active(target.raw()) {
+        let state = access.borrow(&self.core.session);
+        let live = state.connection.lifecycle.status().source() == Some(target.raw());
+        if !live || !self.core.transport.is_active(target.raw()) {
             wait.clear();
             return task::Poll::Ready(Ok(()));
         }
-        if let Err(error) = self.core.waiters().watch_state(wait, &wake) {
+        if let Err(error) = self.core.coordination.waiters().watch_state(wait, &wake) {
             return task::Poll::Ready(Err(failure::Runtime::from(error)));
         }
         task::Poll::Pending
@@ -142,100 +183,97 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> Observe<'o, 'r, 'c, 'b, '
 
     pub fn poll_unblock(
         self,
-        access: local::Access<'_, region::Identity<'d>>,
+        access: &mut region::Token<region::Identity<'d>>,
         wait: &mut fanout::Registration<'o, 'd>,
-        wake: wake::Waker<'d>,
+        wake: wake::Address<'d>,
     ) -> task::Poll<Result<(), failure::Runtime<'c, 'b, 'd, ID>>> {
-        let block = self.core.shared().read(access.read(), |state| {
-            let status = state.connection.lifecycle.status();
-            if let Some(error) = status.rejection() {
-                Err(failure::Runtime::from(error))
-            } else if let Some(cause) = status.failure() {
-                Err(terminal::Outcome::retain(cause).branded())
-            } else {
-                Ok(state.connection.blocked().is_some())
-            }
-        });
-        match block {
-            Err(error) => {
-                wait.clear();
-                task::Poll::Ready(Err(error))
-            }
-            Ok(false) => {
-                wait.clear();
-                task::Poll::Ready(Ok(()))
-            }
-            Ok(true) => match self.core.waiters().watch_flow(wait, &wake) {
-                Ok(()) => task::Poll::Pending,
-                Err(error) => task::Poll::Ready(Err(failure::Runtime::from(error))),
-            },
+        let state = access.borrow(&self.core.session);
+        let status = state.connection.lifecycle.status();
+        let error = if let Some(error) = status.rejection() {
+            Some(failure::Runtime::from(error))
+        } else {
+            status
+                .failure()
+                .map(terminal::Outcome::retain)
+                .map(terminal::Outcome::branded)
+        };
+        if let Some(error) = error {
+            wait.clear();
+            return task::Poll::Ready(Err(error));
+        }
+        if state.connection.blocked().is_none() {
+            wait.clear();
+            return task::Poll::Ready(Ok(()));
+        }
+        match self.core.coordination.waiters().watch_flow(wait, &wake) {
+            Ok(()) => task::Poll::Pending,
+            Err(error) => task::Poll::Ready(Err(failure::Runtime::from(error))),
         }
     }
 
     pub fn poll_epoch(
         self,
-        access: local::Access<'_, region::Identity<'d>>,
+        access: &mut region::Token<region::Identity<'d>>,
         wait: &mut fanout::Registration<'o, 'd>,
-        wake: wake::Waker<'d>,
+        wake: wake::Address<'d>,
     ) -> task::Poll<Result<Epoch<'d, ID>, failure::Runtime<'c, 'b, 'd, ID>>> {
-        self.poll_state(access, wait, wake, Status::epoch, Epoch::from_raw)
+        match self.poll_state::<false>(access, wait, wake) {
+            task::Poll::Ready(Ok(id)) => task::Poll::Ready(Ok(Epoch::from_raw(id))),
+            task::Poll::Ready(Err(error)) => task::Poll::Ready(Err(error)),
+            task::Poll::Pending => task::Poll::Pending,
+        }
     }
 
     pub fn poll_ready(
         self,
-        access: local::Access<'_, region::Identity<'d>>,
+        access: &mut region::Token<region::Identity<'d>>,
         wait: &mut fanout::Registration<'o, 'd>,
-        wake: wake::Waker<'d>,
+        wake: wake::Address<'d>,
     ) -> task::Poll<Result<Ready<'d, ID>, failure::Runtime<'c, 'b, 'd, ID>>> {
-        self.poll_state(access, wait, wake, Status::ready, Ready::from_raw)
+        match self.poll_state::<true>(access, wait, wake) {
+            task::Poll::Ready(Ok(id)) => task::Poll::Ready(Ok(Ready::from_raw(id))),
+            task::Poll::Ready(Err(error)) => task::Poll::Ready(Err(error)),
+            task::Poll::Pending => task::Poll::Pending,
+        }
     }
 
-    fn poll_state<T>(
+    fn poll_state<const READY: bool>(
         self,
-        access: local::Access<'_, region::Identity<'d>>,
+        access: &mut region::Token<region::Identity<'d>>,
         wait: &mut fanout::Registration<'o, 'd>,
-        wake: wake::Waker<'d>,
-        gate: impl Copy + Fn(&Status<'c, 'b, 'd, ID>) -> Option<Id<'d, ID>>,
-        proof: impl FnOnce(Id<'d, ID>) -> T,
-    ) -> task::Poll<Result<T, failure::Runtime<'c, 'b, 'd, ID>>> {
-        let state = self.core.shared().read(access.read(), |state| {
-            let status = state.connection.lifecycle.status();
-            if let Some(error) = status.rejection() {
-                return Err(failure::Runtime::from(error));
-            }
-            match status {
-                Status::Closing(_, cause, _) => Err(terminal::Outcome::retain(cause).branded()),
-                Status::Closed(_, cause, _, _) | Status::Failed(_, cause) => {
-                    Err(terminal::Outcome::retain(cause).branded())
-                }
-                _ => Ok((status.epoch(), gate(status))),
-            }
-        });
-        let (epoch, target) = match state {
-            Ok(state) => state,
-            Err(error) => {
-                wait.clear();
-                return task::Poll::Ready(Err(error));
-            }
-        };
-        if let Some(epoch) = epoch {
-            if self.core.is_active(epoch) {
+        wake: wake::Address<'d>,
+    ) -> task::Poll<Result<RouteId<'d, ID>, failure::Runtime<'c, 'b, 'd, ID>>> {
+        let state = access.borrow(&self.core.session);
+        let status = state.connection.lifecycle.status();
+        if let Some(error) = status.rejection() {
+            wait.clear();
+            return task::Poll::Ready(Err(failure::Runtime::from(error)));
+        }
+        'terminal: {
+            let cause: &terminal::Lease<'c, 'b, 'd> = match status {
+                Status::Closing(_, cause, _) => cause,
+                Status::Closed(_, cause, _, _) | Status::Failed(_, cause) => cause,
+                _ => break 'terminal,
+            };
+            let cause = terminal::Outcome::retain(cause).branded();
+            wait.clear();
+            return task::Poll::Ready(Err(cause));
+        }
+        if let Some(epoch) = status.epoch() {
+            if self.core.transport.is_active(epoch) {
+                let target = if READY { status.ready() } else { Some(epoch) };
                 if let Some(target) = target {
                     wait.clear();
-                    return task::Poll::Ready(Ok(proof(target)));
+                    return task::Poll::Ready(Ok(target));
                 }
             } else {
-                match self
-                    .core
-                    .shared()
-                    .write(access, |state| state.retire_epoch(epoch))
-                {
-                    Change::Applied => self.core.waiters().wake_all(),
+                match access.borrow_mut(&self.core.session).retire_epoch(epoch) {
+                    Change::Applied => self.core.coordination.waiters().wake_all(),
                     Change::Ignored => {}
                 }
             }
         }
-        match self.core.waiters().watch_state(wait, &wake) {
+        match self.core.coordination.waiters().watch_state(wait, &wake) {
             Ok(()) => task::Poll::Pending,
             Err(error) => task::Poll::Ready(Err(failure::Runtime::from(error))),
         }
@@ -243,25 +281,23 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> Observe<'o, 'r, 'c, 'b, '
 }
 
 /// Connection command admission authority.
+#[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Control<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> {
-    core: core::Core<'o, 'r, 'c, 'b, 'd, ID, core::Command>,
+    core: &'o crate::service::Domain<'r, 'c, 'b, 'd, ID>,
 }
 
-impl<const ID: u8> Copy for Control<'_, '_, '_, '_, '_, ID> {}
-
-impl<const ID: u8> Clone for Control<'_, '_, '_, '_, '_, ID> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> Control<'o, 'r, 'c, 'b, 'd, ID> {
-    pub fn retire(self, access: local::Access<'_, region::Identity<'d>>, epoch: Epoch<'d, ID>) {
-        self.core.shared().write(access, |state| {
-            state.retire(epoch.raw(), failure::Reason::Local(LocalOrigin::ApiRequest));
-        });
-        self.core.waiters().wake_all();
+impl<'o, 'r, 'c, 'b, 'd, const ID: u8> Control<'o, 'r, 'c, 'b, 'd, ID> {
+    pub fn retire(self, access: &mut region::Token<region::Identity<'d>>, epoch: Epoch<'d, ID>) {
+        let retire = access.borrow_mut(&self.core.session).retire(
+            epoch.raw(),
+            failure::Reason::Local(LocalOrigin::ScheduledRotation),
+        );
+        self.core.transport.close(
+            epoch.raw(),
+            retire.abort(Reason::Local(LocalOrigin::ScheduledRotation)),
+        );
+        self.core.coordination.waiters().wake_all();
     }
 
     pub fn start<'text>(
@@ -269,8 +305,8 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> Control<'o, 'r, 'c, 'b, '
         ready: Ready<'d, ID>,
         code: u16,
         text: &'text str,
-    ) -> Start<'text, 'o, 'r, 'c, 'b, 'd, ID> {
-        Start::new(self.core, ready, code, text)
+    ) -> Command<'o, 'r, 'c, 'b, 'd, CloseRef<'text>, ID, false> {
+        Command::new(self.core, ready, CloseRef::new(code, text))
     }
 
     pub fn close<'text>(
@@ -278,20 +314,20 @@ impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> Control<'o, 'r, 'c, 'b, '
         ready: Ready<'d, ID>,
         code: u16,
         text: &'text str,
-    ) -> Close<'text, 'o, 'r, 'c, 'b, 'd, ID> {
-        Close::new(self.core, ready, code, text)
+    ) -> Command<'o, 'r, 'c, 'b, 'd, CloseRef<'text>, ID> {
+        Command::new(self.core, ready, CloseRef::new(code, text))
+    }
+
+    pub fn renew<'a>(
+        self,
+        ready: Ready<'d, ID>,
+        update: UpdateSecret<'a>,
+    ) -> Command<'o, 'r, 'c, 'b, 'd, UpdateSecret<'a>, ID> {
+        Command::new(self.core, ready, Ok(update))
     }
 }
 
-const _: () = assert!(
-    mem::size_of::<Connection<'static, 'static, 'static, 'static, 'static, 0>>()
-        == mem::size_of::<usize>()
-);
-const _: () = assert!(
-    mem::size_of::<Observe<'static, 'static, 'static, 'static, 'static, 0>>()
-        == mem::size_of::<usize>()
-);
-const _: () = assert!(
-    mem::size_of::<Control<'static, 'static, 'static, 'static, 'static, 0>>()
-        == mem::size_of::<usize>()
-);
+const _: () =
+    assert!(mem::size_of::<Connection<'_, '_, '_, '_, '_, 0>>() == mem::size_of::<usize>());
+const _: () = assert!(mem::size_of::<Observe<'_, '_, '_, '_, '_, 0>>() == mem::size_of::<usize>());
+const _: () = assert!(mem::size_of::<Control<'_, '_, '_, '_, '_, 0>>() == mem::size_of::<usize>());

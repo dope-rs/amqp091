@@ -1,22 +1,22 @@
 use std::num;
 
 use consumer::delivery;
-use dope::core::driver::schedule::ready::wake;
-use o3::buffer::resident::Shared;
+use dope::core::driver::schedule::ready::wake::{self, table};
+use o3::buffer::resident::Budget;
+use o3::buffer::{View, hold};
+use o3::mem;
 use publish::{confirms, streams};
 
 use crate::failure::{self, terminal, wire};
-use crate::message::field::view;
-use crate::message::property;
+use crate::protocol::method::pulls;
 use crate::protocol::topology::need;
+use crate::protocol::wire::content::Draft;
 use crate::protocol::wire::text::{resident, short};
 use crate::protocol::{self, method, replays, topology};
-use crate::service::content::wait::resource;
-use crate::service::content::wait::wake::Wake;
-use crate::service::content::{payload, pending};
-use crate::state::channel::cancel::lanes;
+use crate::service::content::pending::sealed;
+use crate::service::content::{self, pending};
 use crate::state::channel::methods::{self, flight, send};
-use crate::state::channel::{self, consumer, inbound, publish, returns};
+use crate::state::channel::{self, consumer, publish, returns};
 use crate::state::work;
 
 pub(crate) struct Method<'a, 'c, 'b, 'd, const ID: u8> {
@@ -35,19 +35,19 @@ pub(crate) struct Permit<'a, 'c, 'b, 'd, const ID: u8> {
 pub(crate) struct Publish<'a, 'c, 'b, 'd, const ID: u8> {
     pub(crate) control: &'a mut channel::Control,
     pub(crate) methods: &'a mut methods::Methods<'c, 'b, 'd, ID>,
-    pub(super) confirm: &'a mut confirms::Ledger<'c, 'b, 'd>,
+    pub(crate) confirm: &'a mut confirms::Ledger<'c, 'b, 'd>,
     pub(crate) publishing: &'a mut streams::Flight,
 }
 
 pub(crate) struct Confirm<'a, 'c, 'b, 'd> {
     pub(crate) control: &'a mut channel::Control,
-    pub(super) confirm: &'a mut confirms::Ledger<'c, 'b, 'd>,
+    pub(crate) confirm: &'a mut confirms::Ledger<'c, 'b, 'd>,
 }
 
 pub(crate) struct Content<'a, 'r, 'c, 'b, 'd, const ID: u8> {
     pub(super) phase: channel::Phase,
-    pub(super) inbound: &'a mut inbound::Inbound<'r, 'c, 'b, 'd>,
-    pub(super) returns: &'a mut returns::Queue,
+    pub(super) inbound: &'a mut mem::raw::Storage<pending::Pending<'r, 'c, 'b, 'd>>,
+    pub(super) returns: &'a mut returns::Queue<'c>,
     pub(super) consumers: &'a mut consumer::Set<'b, 'd, ID>,
     pub(super) stores: channel::Stores<'r, 'c, 'b, 'd>,
     pub(super) maximum: usize,
@@ -65,7 +65,8 @@ impl<'c, 'b, 'd, const ID: u8> Method<'_, 'c, 'b, 'd, ID> {
         stores: channel::Stores<'r, 'c, 'b, 'd>,
     ) -> Option<channel::Freed> {
         self.consumers
-            .retire(key, stores.deliveries, || self.methods.replays(key))
+            .registry
+            .retire(key, stores.deliveries, &self.methods.flight)
     }
 
     pub(crate) fn detach<'r>(
@@ -81,80 +82,91 @@ impl<'r, 'c, 'b, 'd, const ID: u8> Content<'_, 'r, 'c, 'b, 'd, ID> {
     pub(crate) fn delivery(
         &mut self,
         tag: &str,
-    ) -> Result<delivery::Route<'r, 'c, 'b, 'd>, resource::Slot> {
+    ) -> Result<delivery::Route<'r, 'c, 'b, 'd>, wire::Route> {
         self.consumers
+            .registry
             .reserve(tag, self.stores.deliveries)
-            .ok_or(resource::Slot::Route)
+            .ok_or(wire::Route::Delivery)
     }
 
-    pub(crate) fn reserve(&self) -> Result<returns::Vacant<'r, 'c, 'b, 'd>, resource::Slot> {
-        self.stores.returns.vacant().ok_or(resource::Slot::Route)
-    }
-
-    pub(crate) fn cancel(&mut self, tag: &str) -> channel::Freed {
-        self.consumers.cancel(tag, self.stores.deliveries)
+    pub(crate) fn reserve(&self) -> Result<returns::Vacant<'r, 'c, 'b, 'd>, wire::Route> {
+        self.stores.returns.vacant().ok_or(wire::Route::Returned)
     }
 
     pub(crate) fn begin(
         &mut self,
         entry: pending::Pending<'r, 'c, 'b, 'd>,
     ) -> Result<(), failure::Error> {
-        self.inbound.begin(self.phase, entry)
-    }
-
-    pub(crate) fn header<E: From<failure::Error>>(
-        &mut self,
-        size: u64,
-        wake: Wake<'b, 'd>,
-        bind: impl FnOnce(
-            usize,
-        ) -> Result<
-            (
-                property::Properties<Shared<'d>, view::TableSpan>,
-                bool,
-                payload::Payload<'b, 'd>,
-            ),
-            E,
-        >,
-    ) -> Result<(), E> {
-        let done = self.inbound.header(size, self.maximum, wake, bind)?;
-        self.route(done);
+        match self.phase {
+            channel::Phase::Closed => {
+                return Err(failure::Error::Protocol(wire::Fault::ContentMethodClosed));
+            }
+            channel::Phase::Opening => {
+                return Err(failure::Error::Protocol(wire::Fault::ContentMethodOpening));
+            }
+            channel::Phase::Open => {}
+            channel::Phase::Closing => {
+                return Err(failure::Error::Protocol(wire::Fault::ContentMethodClosing));
+            }
+        }
+        if let Some(current) = self.inbound.get() {
+            let bound = current.is_bound();
+            return Err(failure::Error::Protocol(
+                wire::Fault::ContentMethodPending {
+                    properties: bound,
+                    body: bound,
+                },
+            ));
+        }
+        *self.inbound = mem::raw::Storage::filled(entry, ());
         Ok(())
     }
 
-    pub(crate) fn body<E: From<failure::Error>>(
+    pub(crate) fn receive<S: hold::raw::Retain<'d>, const HEADER: bool>(
         &mut self,
-        length: usize,
-        wake: Wake<'b, 'd>,
-        store: impl FnOnce(&mut payload::Payload<'b, 'd>) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let done = self.inbound.body(length, wake, store)?;
-        self.route(done);
-        Ok(())
+        source: View<'_, S>,
+        budget: &Budget<'d, S::Payer>,
+        policy: hold::Policy,
+        store: &content::Store<'r, 'c, 'b, 'd, ID>,
+    ) -> Result<Option<pulls::Message<'c, 'b, 'd>>, pending::Error> {
+        if self.phase == channel::Phase::Closing {
+            return Ok(None);
+        }
+        let entry = if HEADER {
+            let budget = budget.any();
+            let draft = Draft::parse(source.as_slice(), &budget)?;
+            let entry = self
+                .inbound
+                .occupied()
+                .ok_or_else(|| failure::Error::Protocol(wire::Fault::ContentHeaderIdle))?;
+            pending::Pending::bind(entry, draft, self.maximum, store)?
+        } else {
+            let mut entry = self
+                .inbound
+                .occupied()
+                .ok_or_else(|| failure::Error::Protocol(wire::Fault::ContentBodyIdle))?;
+            entry.get_mut().body(source, budget, policy, store)?;
+            entry
+        };
+        Ok(sealed::publish(
+            entry,
+            store,
+            self.consumers,
+            self.returns,
+            self.stores.returns,
+        ))
     }
 
     pub(crate) fn next_return<'wait>(
         &mut self,
-        wait: &mut wake::table::Registration<'wait, 'd>,
-        wake: wake::Waker<'d>,
-    ) -> Result<returns::Next<'c, 'b, 'd>, wake::table::Error>
+        wait: &mut Option<table::Registration<'wait, 'd>>,
+        wake: wake::Address<'d>,
+    ) -> Result<returns::Next<'c, 'b, 'd>, table::Error>
     where
         'r: 'wait,
     {
         self.returns
             .next(self.phase, wait, wake, self.stores.returns)
-    }
-
-    fn route(&mut self, done: Option<pending::Complete<'r, 'c, 'b, 'd>>) {
-        match done {
-            Some(pending::Complete::Delivery(Some(claim))) => {
-                self.consumers.route(claim);
-            }
-            Some(pending::Complete::Delivery(None)) | None => {}
-            Some(pending::Complete::Returned(claim)) => {
-                claim.push(self.returns, self.stores.returns)
-            }
-        }
     }
 }
 
@@ -177,10 +189,10 @@ impl<'c, 'b, 'a, 'd, const ID: u8> Method<'a, 'c, 'b, 'd, ID> {
     ) -> Result<Option<send::Command<'_>>, wire::Fault> {
         let pending = self.methods.claim(channel, next)?;
         Ok(match pending.outbound() {
-            send::Outbound::Consumer(key) => self.consumers.tag(*key).map(send::Command::Cancel),
-            send::Outbound::Orphan(tag) => Some(send::Command::Cancel(short::Short::from(tag))),
-            send::Outbound::Close => Some(send::Command::Close),
-            send::Outbound::None => None,
+            methods::Outbound::Consumer(key) => self.consumers.tag(*key).map(send::Command::Cancel),
+            methods::Outbound::Orphan(tag) => Some(send::Command::Cancel(short::Short::from(tag))),
+            methods::Outbound::Close => Some(send::Command::Close),
+            methods::Outbound::None => None,
         })
     }
 
@@ -235,7 +247,7 @@ impl<'c, 'b, 'a, 'd, const ID: u8> Method<'a, 'c, 'b, 'd, ID> {
             }
             replays::Action::Consumer(token) => {
                 let permit = self.methods.replay(expect)?;
-                let key = self.consumers.begin_replay(token)?;
+                let key = self.consumers.registry.begin_replay(token)?;
                 permit.commit(flight::Prepared::ConsumerReplay(key));
                 topo.track();
             }
@@ -263,7 +275,7 @@ impl<'c, 'b, 'd, const ID: u8> Permit<'_, 'c, 'b, 'd, ID> {
                 } else {
                     None
                 };
-                let key = self.consumers.insert(spec)?;
+                let key = self.consumers.registry.insert(spec)?;
                 self.method
                     .commit(flight::Prepared::ConsumerNew { key, identity });
                 topo.track();
@@ -312,9 +324,31 @@ impl<'c, 'b, 'd, const ID: u8> Permit<'_, 'c, 'b, 'd, ID> {
     }
 }
 
-impl<'c, 'b, 'a, 'd, const ID: u8> Publish<'a, 'c, 'b, 'd, ID> {
+impl<const ID: u8> Publish<'_, '_, '_, '_, ID> {
+    pub(crate) fn reply(
+        self,
+        reply: channel::Reply,
+    ) -> Result<Option<channel::Reply>, failure::Error> {
+        if self.control.reply.is_some() {
+            return Err(failure::Error::Capacity(wire::Capacity::Method));
+        }
+        if let channel::Reply::Flow(active) = &reply {
+            self.control.flow_active = *active;
+        }
+        if self.publishing.is_active()
+            || matches!(
+                self.methods.head(),
+                methods::Head::Sent(method::Kind::TxCommit)
+            )
+        {
+            self.control.reply = Some(reply);
+            Ok(None)
+        } else {
+            Ok(Some(reply))
+        }
+    }
+
     pub(crate) fn published(&self) -> u64 {
-        // The active confirmed stream has reserved a tag but not its final frame.
         self.confirm.published()
             - u64::from(self.control.has_confirms() && self.publishing.is_active())
     }
@@ -322,53 +356,33 @@ impl<'c, 'b, 'a, 'd, const ID: u8> Publish<'a, 'c, 'b, 'd, ID> {
     pub(crate) fn is_waiting(&self) -> bool {
         matches!(
             self.methods.head(),
-            methods::Head::Waiting | methods::Head::Sent(method::Kind::Confirm)
-        )
-    }
-
-    pub(crate) fn flight(self) -> &'a mut streams::Flight {
-        self.publishing
-    }
-
-    pub(crate) fn split(self) -> (Confirm<'a, 'c, 'b, 'd>, &'a mut streams::Flight) {
-        (
-            Confirm {
-                control: self.control,
-                confirm: self.confirm,
-            },
-            self.publishing,
+            methods::Head::Waiting
+                | methods::Head::Sent(
+                    method::Kind::Confirm
+                        | method::Kind::TxSelect
+                        | method::Kind::TxCommit
+                        | method::Kind::TxRollback
+                )
         )
     }
 }
 
-impl<'c, 'b, 'a, 'd> Confirm<'a, 'c, 'b, 'd> {
+impl<'c, 'b, 'd> Confirm<'_, 'c, 'b, 'd> {
     pub(crate) fn enable(&mut self) {
         self.control.enable();
-    }
-
-    pub(crate) fn try_reserve<R>(
-        self,
-        admit: impl FnOnce(lanes::Slot<lanes::Confirm>, confirms::Key<'d>) -> Result<R, failure::Error>,
-    ) -> Result<R, failure::Error> {
-        if !self.control.has_confirms() {
-            return Err(failure::Error::Protocol(
-                wire::Fault::ConfirmPublishDisabled,
-            ));
-        }
-        self.confirm.try_reserve(admit)
     }
 
     pub(crate) fn poll(
         &mut self,
         key: confirms::Key<'d>,
-        wake: wake::Waker<'d>,
+        wake: wake::Address<'d>,
     ) -> Option<Result<Option<protocol::Confirmation>, terminal::Outcome<'c, 'b, 'd>>> {
         self.confirm.poll(key, wake)
     }
 
     pub(crate) fn complete(
         &mut self,
-        published: u64,
+        limit: u64,
         tag: u64,
         many: bool,
         result: protocol::Confirmation,
@@ -379,10 +393,10 @@ impl<'c, 'b, 'a, 'd> Confirm<'a, 'c, 'b, 'd> {
                 multiple: many,
             }));
         }
-        self.confirm.complete(published, tag, many, result)
+        self.confirm.complete(limit, tag, many, result)
     }
 
-    pub(crate) fn reap(&mut self, id: num::NonZero<u64>) -> Option<()> {
+    pub(crate) fn reap(&mut self, id: num::NonZero<u64>) -> confirms::Reap {
         self.confirm.reap(id)
     }
 }
@@ -395,11 +409,11 @@ const _: () = {
     assert!(mem::size_of::<Publish<'_, '_, '_, '_, 0>>() == 4 * mem::size_of::<usize>());
     assert!(mem::size_of::<Content<'_, '_, '_, '_, '_, 0>>() == 7 * mem::size_of::<usize>());
     assert!(
-        mem::size_of::<Result<delivery::Route<'_, '_, '_, '_>, resource::Slot>>()
+        mem::size_of::<Result<delivery::Route<'_, '_, '_, '_>, wire::Route>>()
             == mem::size_of::<Option<delivery::Route<'_, '_, '_, '_>>>()
     );
     assert!(
-        mem::size_of::<Result<returns::Vacant<'_, '_, '_, '_>, resource::Slot>>()
+        mem::size_of::<Result<returns::Vacant<'_, '_, '_, '_>, wire::Route>>()
             == mem::size_of::<Option<returns::Vacant<'_, '_, '_, '_>>>()
     );
 };

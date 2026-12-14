@@ -1,28 +1,29 @@
 use std::{cell, mem, num};
 
 use o3::alloc;
-use o3::depot::queue::round::{self, values};
+use o3::depot::queue::round;
 
 use crate::service::cancel::layout::Layout;
-use crate::service::cancel::{Lane, Plan, Signal};
+use crate::service::cancel::rounds::{Rounds, Seat};
+use crate::service::cancel::{Lane, Plan, Queue};
 use crate::state::channel::cancel::lanes;
 use crate::state::channel::methods;
 use crate::state::channels;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Active<'d, const ID: u8> {
-    pub(super) identity: num::NonZero<u64>,
-    lease: channels::Lease<'d, ID>,
+pub(crate) struct Active<'d, const ID: u8> {
+    pub(crate) identity: num::NonZero<u64>,
+    pub(crate) lease: channels::Lease<'d, ID>,
 }
 
 pub(crate) struct Registry<'d, const ID: u8> {
-    entries: values::Values<Active<'d, ID>, { lanes::Kind::COUNT }>,
+    rounds: Rounds<Active<'d, ID>>,
     layout: Layout,
-    cursor: cell::Cell<lanes::Kind>,
+    pub(in crate::service) cursor: cell::Cell<lanes::Kind>,
 }
 
 pub(crate) struct Retry<'a, 'd, const ID: u8> {
-    inner: values::Snapshot<'a, Active<'d, ID>, { lanes::Kind::COUNT }, round::Turn>,
+    owner: &'a Registry<'d, ID>,
     active: Active<'d, ID>,
 }
 
@@ -32,22 +33,18 @@ impl<'d, const ID: u8> Retry<'_, 'd, ID> {
     }
 
     pub(crate) fn complete(self) {
-        let active = self.active;
-        let _ = self.inner.pop_if(|current| current == active);
-    }
-}
-
-impl<'d, const ID: u8> Active<'d, ID> {
-    pub(super) fn lease(&self) -> channels::Lease<'d, ID> {
-        self.lease
+        if let Some((_, head)) = self.owner.rounds.head(lanes::Kind::Control)
+            && head == self.active
+        {
+            let _ = self.owner.rounds.next(lanes::Kind::Control);
+        }
     }
 }
 
 impl<'d, const ID: u8> Registry<'d, ID> {
     pub(crate) fn try_new(plan: Plan) -> Result<Self, alloc::Error> {
-        let lanes = values::Values::try_new(plan.entries() as usize, plan.queues()?)?;
         Ok(Self {
-            entries: lanes,
+            rounds: Rounds::try_new(plan.channels(), plan.layout().slots() as usize)?,
             layout: plan.layout(),
             cursor: cell::Cell::new(lanes::Kind::Reservation),
         })
@@ -59,37 +56,33 @@ impl<'d, const ID: u8> Registry<'d, ID> {
         slot: lanes::Slot<L>,
         lease: channels::Lease<'d, ID>,
         id: L::Identity,
-    ) -> Result<
-        values::Snapshot<'a, Active<'d, ID>, { lanes::Kind::COUNT }, round::Place>,
-        round::Bounds,
-    > {
-        let node = u32::from(ch.offset()) * self.layout.slots()
-            + self.layout.offset(L::KIND, slot.raw())?;
-        let slot = self.entries.try_slot(node as usize)?;
-        let queue = self.lane(u32::from(ch.offset()), L::KIND);
-        let place = slot.try_lane(queue as usize)?;
-        slot.write(Active {
+    ) -> Result<Seat<'a, Active<'d, ID>>, round::Bounds> {
+        let node = self.layout.offset(L::KIND, slot.raw())?;
+        let active = Active {
             identity: id.into(),
             lease,
-        });
-        Ok(place)
+        };
+        self.rounds.seat(ch.offset(), L::KIND, node, active)
     }
 
     pub(crate) fn has_pending(&self) -> bool {
-        self.entries.group::<0>().active().is_some()
-            || self.entries.group::<1>().active().is_some()
-            || self.entries.group::<2>().active().is_some()
-            || self.entries.group::<3>().active().is_some()
-            || self.entries.group::<4>().active().is_some()
+        self.rounds.head(lanes::Kind::Reservation).is_some()
+            || self.rounds.head(lanes::Kind::Method).is_some()
+            || self.rounds.head(lanes::Kind::Consumer).is_some()
+            || self.rounds.head(lanes::Kind::Confirm).is_some()
+            || self.rounds.head(lanes::Kind::Publish).is_some()
     }
 
     pub(crate) fn has_control(&self) -> bool {
-        self.control().is_some()
+        self.rounds.head(lanes::Kind::Control).is_some()
     }
 
-    fn control(&self) -> Option<Retry<'_, 'd, ID>> {
-        let (inner, active) = self.entries.group::<5>().active()?;
-        Some(Retry { inner, active })
+    pub(in crate::service) fn control(&self) -> Option<Retry<'_, 'd, ID>> {
+        let (_, active) = self.rounds.head(lanes::Kind::Control)?;
+        Some(Retry {
+            owner: self,
+            active,
+        })
     }
 
     pub(crate) fn retry(
@@ -98,82 +91,26 @@ impl<'d, const ID: u8> Registry<'d, ID> {
         lease: channels::Lease<'d, ID>,
         method: methods::MethodKey,
     ) -> Result<(), round::Bounds> {
-        let entry = self.activate(index, lanes::Slot::<lanes::Control>::ZERO, lease, method)?;
-        let _ = entry.set(|_| Some(()));
+        let seat = self.activate(index, lanes::Slot::<lanes::Control>::ZERO, lease, method)?;
+        if let Some(active) = seat.get() {
+            seat.raise(active);
+        }
         Ok(())
     }
 
-    pub(crate) fn pop(&self, control: bool) -> Option<Signal<'_, 'd, ID>> {
-        let mut kind = self.cursor.get();
-        let mut left = lanes::Kind::COUNT;
-        while left != 0 {
-            if kind == lanes::Kind::Control
-                && control
-                && let Some(retry) = self.control()
-            {
-                self.cursor.set(Self::advance(kind));
-                return Some(Signal::Control(retry));
-            }
-            let next = match kind {
-                lanes::Kind::Reservation => self.entries.group::<0>().next(),
-                lanes::Kind::Method => self.entries.group::<1>().next(),
-                lanes::Kind::Consumer => self.entries.group::<2>().next(),
-                lanes::Kind::Confirm => self.entries.group::<3>().next(),
-                lanes::Kind::Publish => self.entries.group::<4>().next(),
-                lanes::Kind::Control => None,
-            };
-            let Some(active) = next else {
-                kind = Self::advance(kind);
-                left -= 1;
-                continue;
-            };
-            self.cursor.set(Self::advance(kind));
-            return Some(Signal::Cancel {
-                lease: active.lease,
-                kind,
-                identity: active.identity,
-            });
-        }
-        None
-    }
-
-    pub(crate) fn reap_any(&self, reap: impl FnOnce(channels::Lease<'d, ID>)) {
-        let Some((turn, active)) = self.entries.group::<0>().active() else {
-            return;
-        };
-        reap(active.lease);
-        let _ = turn.pop_if(|current| current == active);
-    }
-
-    pub(crate) fn try_reap<L: Lane<'d, ID>, R>(
+    pub(crate) fn lane(
         &self,
         ch: channels::Index<'_, ID>,
-        lease: channels::Lease<'d, ID>,
-        reap: impl FnOnce(channels::Lease<'d, ID>, num::NonZero<u64>) -> Option<R>,
-    ) -> Result<Option<R>, round::Bounds> {
-        let queue = self.lane(u32::from(ch.offset()), L::KIND);
-        let Some((front, active)) = self.entries.try_lane(queue as usize)?.front() else {
-            return Ok(None);
-        };
-        let Active {
-            lease: held,
-            identity: id,
-        } = active;
-        if lease != held {
-            return Ok(None);
-        }
-        let Some(result) = reap(held, id) else {
-            return Ok(None);
-        };
-        let _ = front.pop_if(|current| current == active);
-        Ok(Some(result))
+        kind: lanes::Kind,
+    ) -> Result<Queue<'_, Active<'d, ID>>, round::Bounds> {
+        self.rounds.lane(ch.offset(), kind)
     }
 
-    const fn lane(&self, ch: u32, kind: lanes::Kind) -> u32 {
-        ch * lanes::Kind::COUNT as u32 + kind.index() as u32
+    pub(crate) fn next(&self, kind: lanes::Kind) -> Option<Active<'d, ID>> {
+        self.rounds.next(kind)
     }
 
-    const fn advance(kind: lanes::Kind) -> lanes::Kind {
+    pub(in crate::service) const fn advance(kind: lanes::Kind) -> lanes::Kind {
         match kind {
             lanes::Kind::Reservation => lanes::Kind::Method,
             lanes::Kind::Method => lanes::Kind::Consumer,

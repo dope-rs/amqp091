@@ -1,18 +1,16 @@
-use std::num;
+use std::{convert::Infallible, num};
 
 use dope::core::Errno;
-use dope::core::driver::schedule::ready::wake::{fanout, queue, table};
-use dope::manifold::client::conn::Transmit;
-use dope::manifold::network::connection::egress::reserve::error;
+use dope::core::driver::schedule::ready::wake::{queue, table};
+use dope::manifold::client::conn::{Transmit, open};
 use dope::net::link::egress::{self};
-use dope::manifold::client::open as opening;
 use o3::alloc;
 use o3::buffer::resident::AllocError;
 use o3::buffer::write::consume::scope;
 use o3::buffer::{hold, storage};
 use o3::depot::arena::slab::key;
-use o3::depot::queue::round;
-use o3::mem::rc;
+use o3::depot::queue::{resident::Refusal, round};
+use o3::mem::{Rejected, rc};
 
 use crate::failure::wire::{field, turn};
 use crate::failure::{self, wire};
@@ -22,7 +20,7 @@ use crate::protocol::wire::{frame, reader};
 
 #[derive(Debug)]
 pub enum Error<Text = short::Buf> {
-    Opening(opening::Exhaustion),
+    Opening(open::Exhaustion),
     Input(scope::Error),
     Retain(rc::Error),
     Allocation {
@@ -45,7 +43,7 @@ pub enum Error<Text = short::Buf> {
         target: wire::Allocation,
         error: hold::Error,
     },
-    Method(key::Error<turn::Request>),
+    Method(Rejected<key::Handle<turn::Request>, key::Observation<{ u32::MAX }, Infallible>>),
     MethodIdentity(num::NonZero<u64>),
     Closed,
     Polled,
@@ -57,9 +55,6 @@ pub enum Error<Text = short::Buf> {
     Protocol(wire::Fault),
     Field(field::Fault),
     Decode(reader::Fault),
-    UnexpectedFlowOk {
-        active: bool,
-    },
     Server {
         reply_code: u16,
         reply_text: Text,
@@ -95,7 +90,6 @@ pub enum Error<Text = short::Buf> {
     InvalidConfig(wire::Config),
     Capacity(wire::Capacity),
     Egress(egress::Rejection),
-    Reserve(error::Lane),
     Encoding(wire::Encode),
     UnknownClass(u16),
     UnknownMethod {
@@ -114,7 +108,7 @@ pub enum Error<Text = short::Buf> {
     WaitCancel(round::Bounds),
     WaitRoute(round::Bounds),
     WaitRegister(round::Bounds),
-    Fanout(fanout::Error),
+    Fanout(Refusal),
     Table(table::Error),
     ServerNamedQueueNotExclusive,
 }
@@ -178,7 +172,6 @@ impl<Text> Error<Text> {
             Self::Protocol(fault) => Error::Protocol(fault),
             Self::Field(fault) => Error::Field(fault),
             Self::Decode(error) => Error::Decode(error),
-            Self::UnexpectedFlowOk { active } => Error::UnexpectedFlowOk { active },
             Self::Server {
                 reply_code: code,
                 reply_text: text,
@@ -210,7 +203,6 @@ impl<Text> Error<Text> {
             Self::InvalidConfig(error) => Error::InvalidConfig(error),
             Self::Capacity(error) => Error::Capacity(error),
             Self::Egress(error) => Error::Egress(error),
-            Self::Reserve(error) => Error::Reserve(error),
             Self::Encoding(error) => Error::Encoding(error),
             Self::UnknownClass(class) => Error::UnknownClass(class),
             Self::UnknownMethod {
@@ -237,7 +229,7 @@ impl<Text> Error<Text> {
     }
 }
 
-impl<'b, 'd> From<Error> for Error<Short<'b, 'd>> {
+impl From<Error> for Error<Short<'_, '_>> {
     fn from(error: Error) -> Self {
         error.map_text(|value| Exact::from_owned(value).into())
     }
@@ -250,14 +242,33 @@ const NOT_ALLOWED: u16 = 530;
 impl<Text> Error<Text> {
     pub(crate) fn close_reply(&self) -> Option<wire::Reply> {
         match self {
-            Self::FrameTooLarge { .. } | Self::Frame(frame::Fault::FrameTooLarge { .. }) => {
-                Some(wire::Reply::Frame)
-            }
+            Self::FrameTooLarge { .. }
+            | Self::Frame(
+                frame::Fault::FrameTooLarge { .. } | frame::Fault::HeartbeatPayload { .. },
+            )
+            | Self::Protocol(wire::Fault::ContentClass { .. }) => Some(wire::Reply::Frame),
             Self::UnknownClass(_)
             | Self::UnknownMethod { .. }
-            | Self::Protocol(wire::Fault::ConnMethod { .. }) => Some(wire::Reply::Command),
-            Self::Protocol(wire::Fault::ContentInterrupted) => Some(wire::Reply::Unexpected),
+            | Self::Frame(frame::Fault::HeartbeatChannel { .. })
+            | Self::Protocol(
+                wire::Fault::ConnMethod { .. } | wire::Fault::ConnectionChannel { .. },
+            ) => Some(wire::Reply::Command),
             Self::Protocol(
+                wire::Fault::ContentInterrupted
+                | wire::Fault::ContentHeaderDuplicate { .. }
+                | wire::Fault::ContentHeaderIdle
+                | wire::Fault::ContentBodyUnbound { .. }
+                | wire::Fault::ContentBodyOverflow(_)
+                | wire::Fault::ContentBodyIdle
+                | wire::Fault::ContentMethodPending { .. }
+                | wire::Fault::ContentSize(_)
+                | wire::Fault::ContentWeight { .. },
+            ) => Some(wire::Reply::Unexpected),
+            Self::Frame(frame::Fault::ContentChannel { .. })
+            | Self::QueueName { .. }
+            | Self::ConsumerTag { .. }
+            | Self::ConsumerCollision { .. }
+            | Self::Protocol(
                 wire::Fault::ChanMethod { .. }
                 | wire::Fault::ChanResponse { .. }
                 | wire::Fault::Response { .. }
@@ -279,19 +290,11 @@ impl<Text> Error<Text> {
                 | wire::Fault::ChannelUnknown { .. }
                 | wire::Fault::ControlRoute { .. }
                 | wire::Fault::ControlMethod { .. }
-                | wire::Fault::ConnectionChannel { .. }
                 | wire::Fault::ChannelBounds(_)
                 | wire::Fault::ChannelZero
                 | wire::Fault::ChannelMax { .. },
             ) => Some(wire::Reply::Channel),
-            Self::QueueName { .. } | Self::ConsumerTag { .. } | Self::ConsumerCollision { .. } => {
-                Some(wire::Reply::Channel)
-            }
-            Self::Frame(_) => None,
-            Self::Protocol(_)
-            | Self::Field(_)
-            | Self::Decode(_)
-            | Self::UnexpectedFlowOk { .. } => Some(wire::Reply::Syntax),
+            Self::Protocol(_) | Self::Field(_) | Self::Decode(_) => Some(wire::Reply::Syntax),
             _ => None,
         }
     }

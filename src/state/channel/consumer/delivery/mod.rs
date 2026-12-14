@@ -1,100 +1,55 @@
-pub(crate) use next::Next;
-use o3::depot::arena::linked::{fifo, slots};
-use o3::depot::capacity;
-use o3::{alloc, depot};
+use std::mem;
 
-use crate::service::content::delivery::Delivery;
+use o3::alloc;
+use o3::base::cell::region;
+use o3::depot::arena::linked::{self, fifo};
+use o3::depot::capacity;
+
+use crate::service::content::pending::Lease;
 use crate::state::channel::Freed;
-use crate::state::channel::consumer::delivery::{self};
 
 mod next;
 
-pub(super) enum Tag {}
-
-#[repr(transparent)]
-/// Raw arena access sealed behind consumer delivery ownership.
-pub(crate) struct Store<'c, 'b, 'd>(depot::raw::Arena<Delivery<'c, 'b, 'd>, delivery::Tag>);
-
-#[repr(transparent)]
-pub(crate) struct Vacant<'r, 'c, 'b, 'd>(
-    slots::Vacant<Delivery<'c, 'b, 'd>, &'r slots::Store<Delivery<'c, 'b, 'd>>, delivery::Tag>,
-);
-
-#[repr(transparent)]
-pub(crate) struct Claim<'r, 'c, 'b, 'd>(
-    slots::Live<Delivery<'c, 'b, 'd>, &'r slots::Store<Delivery<'c, 'b, 'd>>, delivery::Tag>,
-);
+pub(crate) use next::Next;
 
 pub(crate) enum Route<'r, 'c, 'b, 'd> {
-    Queue(Vacant<'r, 'c, 'b, 'd>),
+    Queue(linked::raw::Claim<'r, 'b, Lease<'c, 'b, 'd>>),
     Discard,
 }
 
+#[repr(transparent)]
+pub(crate) struct Store<'c, 'b, 'd>(linked::raw::Scope<'b, Lease<'c, 'b, 'd>>);
+
 impl<'c, 'b, 'd> Store<'c, 'b, 'd> {
-    pub(crate) fn try_new(capacity: capacity::Count) -> Result<Self, alloc::Error> {
-        Ok(Self(depot::raw::Arena::try_new(capacity.get())?))
+    pub(crate) fn try_new(
+        capacity: capacity::Count,
+        seed: region::Seed<'b>,
+    ) -> Result<Self, alloc::Error> {
+        Ok(Self(linked::raw::Scope::try_new(capacity.get(), seed)?))
     }
 
-    pub(crate) fn vacant<'r>(&'r self) -> Option<Vacant<'r, 'c, 'b, 'd>> {
-        self.0.vacant().map(Vacant)
+    pub(crate) fn vacant(&self) -> Option<linked::raw::Claim<'_, 'b, Lease<'c, 'b, 'd>>> {
+        self.0.vacant()
     }
 
-    fn queue<'a>(
-        &'a self,
-        queue: &'a mut fifo::Fifo<delivery::Tag>,
-    ) -> slots::Bound<'a, Delivery<'c, 'b, 'd>, delivery::Tag> {
-        // SAFETY: consumer storage pairs this queue with its original delivery nodes.
-        unsafe { self.0.queue(queue) }
-    }
-
-    pub(in crate::state::channel::consumer) fn pop(
+    pub(super) fn pop(
         &self,
-        queue: &mut fifo::Fifo<delivery::Tag>,
-    ) -> (Option<Delivery<'c, 'b, 'd>>, Freed) {
+        queue: &mut fifo::Fifo<region::Identity<'b>>,
+    ) -> (Option<Lease<'c, 'b, 'd>>, Freed) {
         let was_full = self.0.available() == 0;
-        Freed::popped(was_full, self.queue(queue).pop_front())
+        Freed::popped(was_full, self.0.queue(queue).pop_front())
     }
 
-    pub(in crate::state::channel::consumer) fn drain(
-        &self,
-        queue: &mut fifo::Fifo<delivery::Tag>,
-    ) -> Freed {
+    pub(super) fn drain(&self, queue: &mut fifo::Fifo<region::Identity<'b>>) -> Freed {
         let was_full = self.0.available() == 0;
-        let mut queue = self.queue(queue);
-        let (mut next, freed) = Freed::popped(was_full, queue.pop_front());
-        while next.is_some() {
-            next = queue.pop_front();
-        }
-        freed
-    }
-}
-
-impl<'r, 'c, 'b, 'd> Vacant<'r, 'c, 'b, 'd> {
-    pub(crate) fn insert(self, delivery: Delivery<'c, 'b, 'd>) -> Claim<'r, 'c, 'b, 'd> {
-        Claim(self.0.insert(delivery))
-    }
-}
-
-impl<'r, 'c, 'b, 'd> Claim<'r, 'c, 'b, 'd> {
-    pub(in crate::state::channel::consumer) fn value(&self) -> &Delivery<'c, 'b, 'd> {
-        self.0.get()
-    }
-
-    pub(in crate::state::channel::consumer) fn push(self, queue: &mut fifo::Fifo<delivery::Tag>) {
-        slots::Live::push_back(unsafe { depot::raw::Proof::new((self.0, queue)) });
+        Freed::drain(was_full, self.0.queue(queue))
     }
 }
 
 const _: () = {
+    assert!(mem::size_of::<Store<'_, '_, '_>>() == 3 * mem::size_of::<usize>());
     assert!(
-        std::mem::size_of::<Store<'static, 'static, 'static>>() == 3 * std::mem::size_of::<usize>()
-    );
-    assert!(
-        std::mem::size_of::<Vacant<'static, 'static, 'static, 'static>>()
-            == 2 * std::mem::size_of::<usize>()
-    );
-    assert!(
-        std::mem::size_of::<Claim<'static, 'static, 'static, 'static>>()
-            == 2 * std::mem::size_of::<usize>()
+        mem::size_of::<linked::raw::Claim<'_, '_, Lease<'_, '_, '_>>>()
+            == 2 * mem::size_of::<usize>()
     );
 };

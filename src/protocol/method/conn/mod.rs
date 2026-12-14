@@ -1,7 +1,6 @@
 use std::num::NonZero;
 
-use o3::buffer::hold::scope;
-use o3::buffer::{self};
+use o3::buffer::resident::Budget;
 
 use crate::failure;
 use crate::failure::wire::Fault;
@@ -28,6 +27,8 @@ pub(super) const CLOSE: method::Id = method::Id::new(class::CONNECTION, 50);
 pub(super) const CLOSE_OK: method::Id = method::Id::new(class::CONNECTION, 51);
 pub(super) const BLOCKED: method::Id = method::Id::new(class::CONNECTION, 60);
 pub(super) const UNBLOCKED: method::Id = method::Id::new(class::CONNECTION, 61);
+const UPDATE: method::Id = method::Id::new(class::CONNECTION, 70);
+const UPDATE_OK: method::Id = method::Id::new(class::CONNECTION, 71);
 
 enum CloseText {}
 
@@ -212,9 +213,9 @@ impl method::Spec for Close<'_> {
 }
 
 impl<'d> Close<'d> {
-    pub(crate) fn retain<'input, R: buffer::Cursor + 'input>(
-        payload: &scope::Deferred<'input, 'd, R>,
-        budget: &buffer::resident::Budget<'d>,
+    pub(crate) fn retain<'input>(
+        payload: &'input [u8],
+        budget: &Budget<'d>,
     ) -> Result<Self, failure::Error> {
         let ((code, class, method), text) =
             fields::Decoder::<CloseText>::retain(payload, budget, |mut decoder| {
@@ -242,11 +243,22 @@ impl method::Args for Close<'_> {
     }
 }
 
-pub(crate) struct CloseRef<'a> {
-    pub reply_code: u16,
-    pub reply_text: short::Short<'a>,
-    pub class_id: u16,
-    pub method_id: u16,
+pub struct CloseRef<'a> {
+    pub(crate) reply_code: u16,
+    pub(crate) reply_text: short::Short<'a>,
+    pub(crate) class_id: u16,
+    pub(crate) method_id: u16,
+}
+
+impl<'a> CloseRef<'a> {
+    pub(crate) fn new(code: u16, text: &'a str) -> Result<Self, failure::Error> {
+        Ok(Self {
+            reply_code: code,
+            reply_text: short::Short::new(text)?,
+            class_id: 0,
+            method_id: 0,
+        })
+    }
 }
 
 impl method::Spec for CloseRef<'_> {
@@ -268,9 +280,7 @@ impl method::Spec for CloseOk {
     const ID: method::Id = CLOSE_OK;
 }
 
-impl method::Args for CloseOk {
-    fn write_args<S: wire::Put>(&self, _: &mut S) {}
-}
+impl method::Encode for CloseOk {}
 
 pub struct Blocked<'d> {
     pub reason: resident::Exact<'d>,
@@ -281,9 +291,9 @@ impl method::Spec for Blocked<'_> {
 }
 
 impl<'d> Blocked<'d> {
-    pub(crate) fn retain<'input, R: buffer::Cursor + 'input>(
-        payload: &scope::Deferred<'input, 'd, R>,
-        budget: &buffer::resident::Budget<'d>,
+    pub(crate) fn retain<'input>(
+        payload: &'input [u8],
+        budget: &Budget<'d>,
     ) -> Result<Self, failure::Error> {
         let ((), text) = fields::Decoder::<BlockedText>::retain(payload, budget, |decoder| {
             let (text, decoder) = decoder.short(BlockedText::REASON)?;
@@ -297,4 +307,26 @@ pub struct Unblocked;
 
 impl method::Spec for Unblocked {
     const ID: method::Id = UNBLOCKED;
+}
+
+pub struct UpdateSecret<'a> {
+    pub secret: long::Long<'a>,
+    pub reason: short::Short<'a>,
+}
+
+impl method::Spec for UpdateSecret<'_> {
+    const ID: method::Id = UPDATE;
+}
+
+impl method::Args for UpdateSecret<'_> {
+    fn write_args<S: wire::Put>(&self, out: &mut S) {
+        out.put_long(self.secret);
+        out.put_short(self.reason);
+    }
+}
+
+pub struct UpdateOk;
+
+impl method::Spec for UpdateOk {
+    const ID: method::Id = UPDATE_OK;
 }

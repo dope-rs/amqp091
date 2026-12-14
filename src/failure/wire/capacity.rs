@@ -1,4 +1,5 @@
 use o3::depot::capacity;
+use o3::mem::credit;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,7 +13,7 @@ pub enum Capacity {
     BodyFragments {
         capacity: capacity::Count,
     },
-    BodyBudget(o3::mem::credit::Error),
+    BodyBudget(credit::Error),
     Delivery,
     InboundContent {
         attempted: usize,
@@ -23,6 +24,7 @@ pub enum Capacity {
     OutboundBuffer,
     Outbound(consume::Error),
     OutboundStaging,
+    Settlement,
     ProtocolHeader,
     PublishGeneration,
     ReplaySequence {

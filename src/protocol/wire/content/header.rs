@@ -1,6 +1,6 @@
-use hold::scope;
-use o3::buffer;
-use o3::buffer::{hold, storage};
+use std::num::NonZero;
+
+use o3::buffer::{resident, storage, write::consume};
 
 use crate::failure::{self, wire};
 use crate::message::field::view;
@@ -24,9 +24,15 @@ struct Prefix {
 
 impl Header {
     pub fn decode(payload: storage::Shared) -> Result<Self, failure::Error> {
-        let (head, payload) = payload
-            .try_split()
-            .map_err(|cause| failure::Error::Protocol(wire::Fault::ContentSize(cause)))?;
+        let len = payload.len();
+        let short = || {
+            failure::Error::Protocol(wire::Fault::ContentSize(consume::Error::new(
+                NonZero::<usize>::MIN.saturating_add(13),
+                len,
+            )))
+        };
+        let head = *payload.as_ref().first_chunk::<14>().ok_or_else(short)?;
+        let payload = payload.project(14..len).map_err(|_range| short())?;
         let prefix = Prefix::parse(&head)?;
         let props = property::Properties::decode(prefix.flags, payload)?;
         Ok(Self {
@@ -86,17 +92,20 @@ impl Prefix {
 }
 
 impl<'input, 'd> Draft<'input, 'd> {
-    pub(crate) fn parse<R: buffer::Cursor + 'input>(
-        payload: scope::Deferred<'input, 'd, R>,
+    pub(crate) fn parse(
+        payload: &'input [u8],
+        budget: &resident::Budget<'d>,
     ) -> Result<Self, failure::Error> {
-        let (head, payload) = payload
-            .try_split()
-            .map_err(|cause| failure::Error::Protocol(wire::Fault::ContentSize(cause)))?;
+        let (head, payload) = payload.split_first_chunk::<14>().ok_or_else(|| {
+            failure::Error::Protocol(wire::Fault::ContentSize(consume::Error::new(
+                NonZero::<usize>::MIN.saturating_add(13),
+                payload.len(),
+            )))
+        })?;
         let prefix = Prefix::parse(head)?;
-        let props = property::Properties::decode(prefix.flags, source::Source::new(payload))?;
         Ok(Self {
             body_size: prefix.body_size,
-            properties: props.into_state(),
+            properties: source::State::try_new(prefix.flags, payload, *budget)?,
         })
     }
 

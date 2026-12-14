@@ -7,7 +7,7 @@ pub struct Exit<'c, 'b, 'd, const ID: u8> {
     pub(super) reason: failure::Reason,
 }
 
-impl<'c, 'b, 'd, const ID: u8> Exit<'c, 'b, 'd, ID> {
+impl<'b, 'd, const ID: u8> Exit<'_, 'b, 'd, ID> {
     pub fn generation(&self) -> u64 {
         self.cause.generation()
     }

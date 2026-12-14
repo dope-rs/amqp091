@@ -1,20 +1,19 @@
 use std::num;
 
-use o3::depot::arena::hash::runtime;
 use o3::depot::arena::slab::key::Handle;
 
 use crate::state::channel::consumer;
 
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Key(Handle<runtime::Domain<consumer::Tag>>);
+pub(crate) struct Key(Handle<consumer::Tag>);
 
 impl Key {
-    pub(super) const fn from_raw(raw: Handle<runtime::Domain<consumer::Tag>>) -> Self {
+    pub(super) const fn from_raw(raw: Handle<consumer::Tag>) -> Self {
         Self(raw)
     }
 
-    pub(super) const fn raw(self) -> Handle<runtime::Domain<consumer::Tag>> {
+    pub(super) const fn raw(self) -> Handle<consumer::Tag> {
         self.0
     }
 

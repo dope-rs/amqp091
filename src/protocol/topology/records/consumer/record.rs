@@ -5,10 +5,10 @@ use crate::failure;
 use crate::protocol::topology::records::queue;
 use crate::protocol::wire::schema::consume;
 use crate::protocol::wire::text::{resident, short};
-use crate::protocol::wire::{self, bytes};
+use crate::protocol::wire::{self, Stored};
 
 pub(crate) struct Record<'b, 'd, const ID: u8> {
-    record: bytes::Bytes<'d, consume::Layout>,
+    record: Stored<'d, consume::Layout, 2>,
     queue: Option<queue::Key<'d, ID>>,
     consumer_tag: Option<resident::Identity<'b>>,
 }
@@ -19,16 +19,9 @@ impl<'b, 'd, const ID: u8> Record<'b, 'd, ID> {
         queue: Option<queue::Key<'d, ID>>,
         encoded: wire::Encoded<'_, consume::Layout>,
         name: short::Name<'_>,
+        tag: short::Short<'_>,
     ) -> Result<Self, failure::Error> {
-        let record = if name.is_empty() == encoded.field(consume::Layout::QUEUE).is_empty() {
-            bytes::Bytes::capture(budget, encoded)?
-        } else {
-            bytes::Bytes::<consume::Layout>::capture_with(
-                budget,
-                encoded,
-                bytes::Patch::default().with(consume::Layout::QUEUE, name.into()),
-            )?
-        };
+        let record = encoded.capture(budget, [name.into(), tag])?;
         Ok(Self {
             record,
             queue,
@@ -66,7 +59,7 @@ impl<'b, 'd, const ID: u8> Record<'b, 'd, ID> {
         self.consumer_tag = Some(tag);
     }
 
-    pub(in crate::protocol) const fn wire(&self) -> &bytes::Bytes<'d, consume::Layout> {
+    pub(in crate::protocol) const fn wire(&self) -> &Stored<'d, consume::Layout, 2> {
         &self.record
     }
 }

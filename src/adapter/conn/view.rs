@@ -4,13 +4,12 @@ use crate::adapter::conn::Ready;
 use crate::failure;
 use crate::state::shared;
 
-/// Ephemeral view whose higher-ranked state borrow cannot escape one read.
 #[derive(Clone, Copy)]
 pub struct View<'state, 'r, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> {
     pub(in crate::adapter::conn) state: &'state shared::Session<'r, 'c, 'b, 'd, ID>,
 }
 
-impl<'r, 'c: 'r, 'b: 'c, 'state, 'd: 'b, const ID: u8> View<'state, 'r, 'c, 'b, 'd, ID> {
+impl<'c, 'b, 'state, 'd, const ID: u8> View<'state, '_, 'c, 'b, 'd, ID> {
     pub fn last_exit(self) -> Option<&'state failure::Exit<'c, 'b, 'd, ID>> {
         let life = &self.state.connection.lifecycle;
         life.status().exit().or(life.previous.as_ref())

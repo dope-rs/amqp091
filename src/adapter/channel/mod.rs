@@ -1,23 +1,25 @@
-use std::{marker, mem, task};
+use std::{
+    marker,
+    mem::{align_of, size_of},
+};
 
-use dope::core::driver::schedule::ready::wake::{fanout, queue, table};
+use dope::core::driver::schedule::ready::wake::{fanout, table};
 
-mod open;
-pub(in crate::adapter) mod receipt;
+pub(crate) mod receipt;
 mod returned;
 pub(in crate::adapter) mod route;
 
 use dope::core::driver::schedule::ready::wake;
-use o3::base::cell::{local, region};
-use o3::depot::queue::resident::fifo;
-pub use open::Open;
+use dope_fiber::task::Fiber;
+use o3::base::cell::region;
+use o3::mem::{self, lease::Open};
+use receipt::Receipt;
 pub use returned::Returned;
 
-use crate::adapter::core::egress;
-use crate::adapter::{self, conn, core};
-use crate::failure;
-use crate::protocol::method::{self, channel};
-use crate::service::cancel::{self};
+use crate::adapter::{Gate, conn, consumer::Confirmed, method::Call, publish};
+use crate::failure::{self, wire::Fault};
+use crate::protocol::method::{Finish, tx};
+use crate::service::{EpochAccess, cancel};
 use crate::state::channel::cancel::lanes;
 use crate::state::channel::returns;
 use crate::state::{channels, shared};
@@ -30,13 +32,46 @@ pub struct Lease<'c, 'd, const ID: u8> {
     scope: marker::PhantomData<fn(&'c ()) -> &'c ()>,
 }
 
+#[repr(transparent)]
+pub struct Transaction<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8>(
+    Receipt<'o, 'r, 'c, 'b, 'd, ID>,
+);
+
+impl<'o, 'r, 'c, 'b, 'd, const ID: u8> Finish<(), Receipt<'o, 'r, 'c, 'b, 'd, ID>>
+    for Transaction<'o, 'r, 'c, 'b, 'd, ID>
+{
+    fn finish((): (), receipt: Receipt<'o, 'r, 'c, 'b, 'd, ID>) -> Result<Self, failure::Error> {
+        Ok(Self(receipt))
+    }
+}
+
+impl<'o, 'r, 'c, 'b, 'd, const ID: u8> Transaction<'o, 'r, 'c, 'b, 'd, ID> {
+    pub fn commit(
+        &self,
+    ) -> impl Fiber<'d, Output = Result<Confirmed<()>, failure::Runtime<'c, 'b, 'd, ID>>> {
+        Call::new(self.0.core(), self.0.ready, self.0.lease(), tx::Commit)
+    }
+
+    pub fn rollback(
+        &self,
+    ) -> impl Fiber<'d, Output = Result<(), failure::Runtime<'c, 'b, 'd, ID>>> {
+        Call::new(self.0.core(), self.0.ready, self.0.lease(), tx::Rollback)
+    }
+
+    pub fn publish<'exchange, 'key, 'props, 'body>(
+        &self,
+        draft: publish::Request<'exchange, 'key, 'props, 'body>,
+    ) -> publish::Send<'exchange, 'key, 'props, 'body, 'o, 'r, 'c, 'b, 'd, ID> {
+        publish::Publish::new(self.0.core()).send(self.0.ready, self.0.lease(), draft)
+    }
+}
+
 pub struct Reservation<'o, 'c: 'o, 'd: 'c, const ID: u8> {
-    cancellation:
-        o3::mem::Lease<cancel::Ticket<'o, 'd, lanes::Reservation, ID>, o3::mem::lease::Open>,
+    cancellation: mem::Lease<cancel::Ticket<'o, 'd, lanes::Reservation, ID>, Open>,
     scope: marker::PhantomData<fn(&'c ()) -> &'c ()>,
 }
 
-impl<'o, 'c: 'o, 'd: 'c, const ID: u8> Reservation<'o, 'c, 'd, ID> {
+impl<'c, 'd, const ID: u8> Reservation<'_, 'c, 'd, ID> {
     /// Commits the unique reservation and retires its cancellation authority.
     pub fn commit(self) -> Lease<'c, 'd, ID> {
         let (ticket, ()) = self.cancellation.into_parts();
@@ -57,27 +92,9 @@ impl<'o, 'c: 'o, 'd: 'c, const ID: u8> Reservation<'o, 'c, 'd, ID> {
     pub fn lease(&self) -> Lease<'c, 'd, ID> {
         Lease::from_raw(self.cancellation.sink().identity())
     }
-
-    pub fn open<'r, 'b: 'c>(
-        self,
-        amqp: adapter::Adapter<'o, 'r, 'c, 'b, 'd, ID>,
-        mut access: local::Access<'_, region::Identity<'d>>,
-        target: conn::Ready<'d, ID>,
-    ) -> Result<Open<'o, 'r, 'c, 'b, 'd, ID>, failure::Runtime<'c, 'b, 'd, ID>> {
-        match amqp
-            .methods()
-            .reserve(access.reborrow(), target, self.lease(), channel::Open)
-        {
-            Ok(call) => Ok(Open::new(amqp, self, call)),
-            Err(error) => {
-                amqp.channels().release(access, self);
-                Err(error)
-            }
-        }
-    }
 }
 
-impl<'c, 'd, const ID: u8> Lease<'c, 'd, ID> {
+impl<'d, const ID: u8> Lease<'_, 'd, ID> {
     pub(crate) const fn from_raw(raw: channels::Lease<'d, ID>) -> Self {
         Self {
             raw,
@@ -94,247 +111,192 @@ impl<'c, 'd, const ID: u8> Lease<'c, 'd, ID> {
     }
 }
 
+#[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Channels<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> {
-    core: core::Core<'o, 'r, 'c, 'b, 'd, ID, core::Channels>,
+    core: &'o crate::service::Domain<'r, 'c, 'b, 'd, ID>,
 }
 
-impl<const ID: u8> Copy for Channels<'_, '_, '_, '_, '_, ID> {}
-
-impl<const ID: u8> Clone for Channels<'_, '_, '_, '_, '_, ID> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, const ID: u8> Channels<'o, 'r, 'c, 'b, 'd, ID> {
-    pub(super) const fn new(core: core::Core<'o, 'r, 'c, 'b, 'd, ID, core::Channels>) -> Self {
+impl<'o, 'r, 'c, 'b, 'd, const ID: u8> Channels<'o, 'r, 'c, 'b, 'd, ID> {
+    pub(super) const fn new(core: &'o crate::service::Domain<'r, 'c, 'b, 'd, ID>) -> Self {
         Self { core }
     }
 
     pub fn reserve(
         self,
-        access: local::Access<'_, region::Identity<'d>>,
+        access: &mut region::Token<region::Identity<'d>>,
         target: conn::Ready<'d, ID>,
         id: u16,
     ) -> Result<Reservation<'o, 'c, 'd, ID>, failure::Runtime<'c, 'b, 'd, ID>> {
-        self.admit::<true>(access, target, id)
+        let state = self.reap(access, target, Some(id))?;
+        if id == 0 {
+            return Err(failure::Error::Protocol(Fault::ChannelZero).into());
+        }
+        state.connection.try_channel(id)?;
+        self.acquire::<true>(state, id)
     }
 
     pub fn next(
         self,
-        access: local::Access<'_, region::Identity<'d>>,
+        access: &mut region::Token<region::Identity<'d>>,
         target: conn::Ready<'d, ID>,
     ) -> Result<Reservation<'o, 'c, 'd, ID>, failure::Runtime<'c, 'b, 'd, ID>> {
-        self.admit::<false>(access, target, 0)
+        let state = self.reap(access, target, None)?;
+        let max = state.connection.negotiated().channel_max;
+        self.acquire::<false>(state, if max == 0 { u16::MAX } else { max })
     }
 
-    fn admit<const EXACT: bool>(
+    fn acquire<const EXACT: bool>(
         self,
-        access: local::Access<'_, region::Identity<'d>>,
-        target: conn::Ready<'d, ID>,
-        id: u16,
+        state: &mut shared::Session<'r, 'c, 'b, 'd, ID>,
+        bound: u16,
     ) -> Result<Reservation<'o, 'c, 'd, ID>, failure::Runtime<'c, 'b, 'd, ID>> {
-        match core::Gate::new(self.core, target).with(
-            access,
-            |state| -> Result<Reservation<'o, 'c, 'd, ID>, failure::Error> {
-                self.reap(state, EXACT.then_some(id))?;
-                let max = state.connection.negotiated().channel_max;
-                let init = |index, raw| {
-                    Ok(Reservation {
-                        cancellation: o3::mem::Lease::open(
-                            self.core.cancel().issue(
-                                index,
-                                raw,
-                                lanes::Slot::<lanes::Reservation>::ZERO,
-                                raw,
-                            )?,
-                            (),
-                        ),
-                        scope: marker::PhantomData,
-                    })
-                };
-                if EXACT {
-                    state.routes.reserve(id, max, init)
-                } else {
-                    state.routes.next(max, init)
-                }
-            },
-        ) {
-            crate::service::EpochAccess::Live(Ok(slot)) => Ok(slot),
-            crate::service::EpochAccess::Live(Err(error)) => Err(failure::Runtime::from(error)),
-            crate::service::EpochAccess::Terminal(cause) => Err(cause.branded()),
-            crate::service::EpochAccess::Unknown => {
-                Err(failure::Runtime::from(failure::Error::Closed))
-            }
-        }
+        let ticket = state
+            .routes
+            .channels
+            .acquire::<EXACT>(bound, &self.core.coordination)?;
+        Ok(Reservation {
+            cancellation: mem::Lease::open(ticket, ()),
+            scope: marker::PhantomData,
+        })
     }
 
-    fn reap(
+    fn reap<'a>(
         self,
-        state: &mut shared::Edit<'_, 'r, 'c, 'b, 'd, ID>,
+        access: &'a mut region::Token<region::Identity<'d>>,
+        target: conn::Ready<'d, ID>,
         id: Option<u16>,
-    ) -> Result<(), failure::Error> {
-        match id {
+    ) -> Result<&'a mut shared::Session<'r, 'c, 'b, 'd, ID>, failure::Runtime<'c, 'b, 'd, ID>>
+    where
+        'o: 'a,
+    {
+        let state = match Gate::new(self.core, target).with(access) {
+            EpochAccess::Live(state) => state,
+            EpochAccess::Terminal(cause) => return Err(cause.branded()),
+            EpochAccess::Unknown => return Err(failure::Error::Closed.into()),
+        };
+        let registry = &self.core.coordination.cancellations;
+        let active = match id {
             Some(id) => {
                 let Some(lease) = state.routes.lease(id) else {
-                    return Ok(());
+                    return Ok(state);
                 };
-                let Some(index) = state.routes.project(lease, |route| route.index) else {
-                    return Ok(());
+                let Some(view) = state.routes.project(lease) else {
+                    return Ok(state);
                 };
-                let _ = self.core.cancel().try_reap::<lanes::Reservation, _>(
-                    index,
-                    lease,
-                    |held, _| {
-                        state.routes.collect(held);
-                        Some(())
-                    },
-                )?;
+                let lane = registry
+                    .lane(view.index, lanes::Kind::Reservation)
+                    .map_err(failure::Error::Cancellation)?;
+                let Some(active) = lane.front() else {
+                    return Ok(state);
+                };
+                if active.lease != lease {
+                    return Ok(state);
+                }
+                lane.pop_front()
             }
-            None => self.core.cancel().reap_any(|lease| {
-                state.routes.collect(lease);
-            }),
+            None => registry.next(lanes::Kind::Reservation),
+        };
+        if let Some(active) = active {
+            state.routes.collect(active.lease);
         }
-        Ok(())
+        Ok(state)
     }
 
     pub fn current(
         self,
-        access: local::Access<'_, region::Identity<'d>>,
+        access: &mut region::Token<region::Identity<'d>>,
         id: u16,
     ) -> Option<Lease<'c, 'd, ID>> {
-        self.core.shared().read(access.read(), |state| {
-            state.routes.lease(id).map(Lease::from_raw)
-        })
+        access
+            .borrow(&self.core.session)
+            .routes
+            .lease(id)
+            .map(Lease::from_raw)
     }
 
     pub fn release(
         self,
-        access: local::Access<'_, region::Identity<'d>>,
+        access: &mut region::Token<region::Identity<'d>>,
         slot: Reservation<'o, 'c, 'd, ID>,
     ) {
         let lease = slot.commit();
-        self.core.shared().write(access, |state| {
-            state.routes.collect(lease.raw());
-        });
-    }
-
-    /// Waits for exact channel order and transport credit while the caller
-    /// retains the semantic method value.
-    /// After `Pending`, retain `credit` for the next poll or pass it to
-    /// [`Self::cancel_send`] before abandoning the operation.
-    pub fn poll_send<M: method::Encode>(
-        self,
-        access: local::Access<'_, region::Identity<'d>>,
-        target: conn::Epoch<'d, ID>,
-        lease: Lease<'c, 'd, ID>,
-        method: &M,
-        credit: &mut queue::Registration<'o, 'd, fifo::Scope<'c>>,
-        wake: wake::Waker<'d>,
-    ) -> task::Poll<Result<(), failure::Runtime<'c, 'b, 'd, ID>>> {
-        egress::Egress::new(self.core).poll(
-            access,
-            target.raw(),
-            lease,
-            |output| method.write(output, lease.id()),
-            credit,
-            wake,
-        )
-    }
-
-    /// Cancels a pending send and wakes at most one successor in its original
-    /// channel or transport-credit lane. The wake is a retry hint; its recipient
-    /// must recheck admission.
-    pub fn cancel_send(self, credit: &mut queue::Registration<'o, 'd, fifo::Scope<'c>>) {
-        self.core.permits().cancel(credit);
+        access
+            .borrow_mut(&self.core.session)
+            .routes
+            .collect(lease.raw());
     }
 
     pub fn flow_active(
         self,
-        access: local::Access<'_, region::Identity<'d>>,
+        access: &mut region::Token<region::Identity<'d>>,
         target: conn::Ready<'d, ID>,
         lease: Lease<'c, 'd, ID>,
     ) -> Result<Option<bool>, failure::Runtime<'c, 'b, 'd, ID>> {
-        match core::Gate::new(self.core, target).with(access, |state| {
-            state
-                .routes
-                .project(lease.raw(), |route| {
-                    (!route.channel.is_retiring()).then(|| route.channel.control().is_flow())
-                })
-                .flatten()
-        }) {
-            crate::service::EpochAccess::Live(value) => Ok(value),
-            crate::service::EpochAccess::Terminal(cause) => Err(cause.branded()),
-            crate::service::EpochAccess::Unknown => {
-                Err(failure::Runtime::from(failure::Error::Closed))
-            }
+        match Gate::new(self.core, target).with(access) {
+            EpochAccess::Live(state) => Ok(state.routes.project(lease.raw()).and_then(|route| {
+                (!route.channel.is_retiring()).then(|| route.channel.control().is_flow())
+            })),
+            EpochAccess::Terminal(cause) => Err(cause.branded()),
+            EpochAccess::Unknown => Err(failure::Runtime::from(failure::Error::Closed)),
         }
     }
 
     pub fn next_return(
         self,
-        access: local::Access<'_, region::Identity<'d>>,
+        access: &mut region::Token<region::Identity<'d>>,
         target: conn::Ready<'d, ID>,
         lease: Lease<'c, 'd, ID>,
-        wait: &mut table::Registration<'o, 'd>,
-        wake: wake::Waker<'d>,
+        wait: &mut Option<table::Registration<'o, 'd>>,
+        wake: wake::Address<'d>,
     ) -> Result<Option<Returned<'c, 'b, 'd>>, failure::Runtime<'c, 'b, 'd, ID>> {
-        let stores = self.core.stores();
-        let next = core::Gate::new(self.core, target).with(access, |state| {
-            state.routes.project(lease.raw(), |route| {
-                route.channel.content(stores).next_return(wait, wake)
-            })
-        });
-        if !matches!(
-            next,
-            crate::service::EpochAccess::Live(Some(Ok(returns::Next::Pending)))
-        ) {
-            wait.clear();
+        let stores = self.core.content.stores();
+        let state = match Gate::new(self.core, target).with(access) {
+            EpochAccess::Live(state) => state,
+            EpochAccess::Terminal(cause) => {
+                *wait = None;
+                return Err(cause.branded());
+            }
+            EpochAccess::Unknown => {
+                *wait = None;
+                return Err(failure::Runtime::from(failure::Error::Closed));
+            }
+        };
+        let Some(route) = state.routes.project(lease.raw()) else {
+            *wait = None;
+            return Err(failure::Runtime::from(failure::Error::Closed));
+        };
+        let next = route.channel.content(stores).next_return(wait, wake);
+        if !matches!(next, Ok(returns::Next::Pending)) {
+            *wait = None;
         }
         match next {
-            crate::service::EpochAccess::Live(Some(Ok(returns::Next::Item {
+            Ok(returns::Next::Item {
                 returned: item,
                 freed,
-            }))) => {
+            }) => {
                 self.core
+                    .content
                     .wake_route(target.epoch().raw(), freed)
                     .map_err(failure::Runtime::from)?;
                 Ok(Some(item))
             }
-            crate::service::EpochAccess::Live(Some(Ok(returns::Next::Pending))) => Ok(None),
-            crate::service::EpochAccess::Live(Some(Ok(returns::Next::Closed))) => {
-                Err(failure::Runtime::from(failure::Error::Closed))
-            }
-            crate::service::EpochAccess::Live(Some(Err(error))) => {
-                Err(failure::Runtime::from(failure::Error::Table(error)))
-            }
-            crate::service::EpochAccess::Terminal(cause) => Err(cause.branded()),
-            crate::service::EpochAccess::Live(None) | crate::service::EpochAccess::Unknown => {
-                Err(failure::Runtime::from(failure::Error::Closed))
-            }
+            Ok(returns::Next::Pending) => Ok(None),
+            Ok(returns::Next::Closed) => Err(failure::Runtime::from(failure::Error::Closed)),
+            Err(error) => Err(failure::Runtime::from(failure::Error::Table(error))),
         }
     }
 
     pub fn watch_flow(
         self,
         wait: &mut fanout::Registration<'o, 'd>,
-        wake: &wake::Waker<'d>,
+        wake: &wake::Address<'d>,
     ) -> Result<(), failure::Error> {
-        self.core.waiters().watch_flow(wait, wake)
+        self.core.coordination.waiters().watch_flow(wait, wake)
     }
 }
 
-const _: () = assert!(
-    mem::size_of::<Channels<'static, 'static, 'static, 'static, 'static, 0>>()
-        == mem::size_of::<usize>()
-);
-const _: () = assert!(
-    mem::size_of::<Lease<'static, 'static, 0>>() == mem::size_of::<channels::Lease<'static, 0>>()
-);
-const _: () = assert!(
-    mem::align_of::<Lease<'static, 'static, 0>>() == mem::align_of::<channels::Lease<'static, 0>>()
-);
-const _: () = assert!(
-    mem::size_of::<Reservation<'static, 'static, 'static, 0>>() == 4 * mem::size_of::<usize>()
-);
+const _: () = assert!(size_of::<Channels<'_, '_, '_, '_, '_, 0>>() == size_of::<usize>());
+const _: () = assert!(size_of::<Lease<'_, '_, 0>>() == size_of::<channels::Lease<'_, 0>>());
+const _: () = assert!(align_of::<Lease<'_, '_, 0>>() == align_of::<channels::Lease<'_, 0>>());
+const _: () = assert!(size_of::<Reservation<'_, '_, '_, 0>>() == 3 * size_of::<usize>());

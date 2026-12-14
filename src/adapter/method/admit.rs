@@ -1,159 +1,138 @@
-use o3::base::cell::{local, region};
-use o3::depot::queue::resident::fifo;
+use o3::base::cell::region;
+use o3::buffer::resident::Budget;
 
 use crate::adapter::channel::route;
-use crate::adapter::core;
 use crate::failure;
 use crate::protocol::topology::need;
-use crate::protocol::wire::text::short;
+use crate::protocol::topology::records::queue;
+use crate::protocol::wire::{frame, outputs};
 use crate::protocol::{method, topology, wire};
-use crate::service::cancel;
-use crate::state::channel::cancel::lanes;
-use crate::state::work::requests::Defer;
 use crate::state::work::{self, requests};
 
-pub trait Admit<'d, M, const ID: u8>
+pub(crate) trait Admit<'d, M, const ID: u8>
 where
     M: requests::Source<'d>,
 {
-    fn admit<'o, 'r: 'o, 'c: 'r, 'b: 'c>(
-        route: route::Route<'o, 'r, 'c, 'b, 'd, ID, core::Methods>,
-        access: local::Access<'_, region::Identity<'d>>,
-        ticket: &cancel::Ticket<'o, 'd, lanes::Method, ID>,
+    type Proof;
+
+    fn encode<'o, 'r: 'o, 'c: 'r, 'b: 'c>(
         method: &M,
-    ) -> Result<core::Admit<'c, 'b, 'd, fifo::Index<'c>, ID>, Defer>;
+        route: route::Route<'o, 'r, 'c, 'b, 'd, ID>,
+        access: &mut region::Token<region::Identity<'d>>,
+        output: &mut wire::Writer,
+    ) -> Self::Proof;
+
+    fn prepare<'c, 'b>(
+        method: &M,
+        proof: Self::Proof,
+        bytes: &[u8],
+        budget: &Budget<'d>,
+        topology: &mut topology::State<'_, 'c, 'b, 'd, ID>,
+    ) -> Result<work::Admit<'c, 'b, 'd, ID>, failure::Error>;
 }
 
 impl<'d, M, const ID: u8> Admit<'d, M, ID> for requests::Plain
 where
-    M: method::Op<'d> + requests::Source<'d, Policy<ID> = Self>,
+    M: requests::Source<'d, Policy<ID> = Self>,
 {
-    fn admit<'o, 'r: 'o, 'c: 'r, 'b: 'c>(
-        route: route::Route<'o, 'r, 'c, 'b, 'd, ID, core::Methods>,
-        access: local::Access<'_, region::Identity<'d>>,
-        ticket: &cancel::Ticket<'o, 'd, lanes::Method, ID>,
+    type Proof = ();
+
+    fn encode<'o, 'r: 'o, 'c: 'r, 'b: 'c>(
         method: &M,
-    ) -> Result<core::Admit<'c, 'b, 'd, fifo::Index<'c>, ID>, Defer> {
-        let core = route.core();
-        let id = route.lease().id();
-        route.try_frame(
-            access,
-            |output, _| method::Encode::write(method, output, id),
-            |route, _, ()| {
-                commit::<M, ID>(core, ticket, route, |_| {
-                    Ok(work::Admit::Direct(need::IdentityPlan::None))
-                })
-            },
-        )
+        route: route::Route<'o, 'r, 'c, 'b, 'd, ID>,
+        _: &mut region::Token<region::Identity<'d>>,
+        output: &mut wire::Writer,
+    ) {
+        method::Encode::write(method, output, route.lease().id());
+    }
+
+    fn prepare<'c, 'b>(
+        _: &M,
+        (): (),
+        _: &[u8],
+        _: &Budget<'d>,
+        _: &mut topology::State<'_, 'c, 'b, 'd, ID>,
+    ) -> Result<work::Admit<'c, 'b, 'd, ID>, failure::Error> {
+        Ok(work::Admit::Direct(need::IdentityPlan::None))
     }
 }
 
 impl<'d, M, const ID: u8> Admit<'d, M, ID> for requests::Keep
 where
-    M: method::Op<'d> + requests::Source<'d, Policy<ID> = Self> + requests::Prepare<'d, ID>,
+    M: requests::Source<'d, Policy<ID> = Self> + requests::Prepare<'d, ID>,
 {
-    fn admit<'o, 'r: 'o, 'c: 'r, 'b: 'c>(
-        route: route::Route<'o, 'r, 'c, 'b, 'd, ID, core::Methods>,
-        access: local::Access<'_, region::Identity<'d>>,
-        ticket: &cancel::Ticket<'o, 'd, lanes::Method, ID>,
+    type Proof = ();
+
+    fn encode<'o, 'r: 'o, 'c: 'r, 'b: 'c>(
         method: &M,
-    ) -> Result<core::Admit<'c, 'b, 'd, fifo::Index<'c>, ID>, Defer> {
-        let core = route.core();
-        let id = route.lease().id();
-        route.try_frame(
-            access,
-            |output, _| method::Encode::write(method, output, id),
-            |route, _, ()| {
-                commit::<M, ID>(core, ticket, route, |topo| {
-                    requests::Prepare::prepare(method, topo)
-                })
-            },
-        )
+        route: route::Route<'o, 'r, 'c, 'b, 'd, ID>,
+        _: &mut region::Token<region::Identity<'d>>,
+        output: &mut wire::Writer,
+    ) {
+        method::Encode::write(method, output, route.lease().id());
+    }
+
+    fn prepare<'c, 'b>(
+        method: &M,
+        (): (),
+        _: &[u8],
+        _: &Budget<'d>,
+        topology: &mut topology::State<'_, 'c, 'b, 'd, ID>,
+    ) -> Result<work::Admit<'c, 'b, 'd, ID>, failure::Error> {
+        requests::Prepare::prepare(method, topology)
     }
 }
 
 impl<'d, M, const ID: u8> Admit<'d, M, ID> for requests::Tracked
 where
-    M: method::Op<'d>
-        + requests::Source<'d, Policy<ID> = Self>
+    M: requests::Source<'d, Policy<ID> = Self>
         + requests::Capture<'d, ID>
         + method::Record<<M as requests::Capture<'d, ID>>::Schema>,
 {
-    fn admit<'o, 'r: 'o, 'c: 'r, 'b: 'c>(
-        route: route::Route<'o, 'r, 'c, 'b, 'd, ID, core::Methods>,
-        access: local::Access<'_, region::Identity<'d>>,
-        ticket: &cancel::Ticket<'o, 'd, lanes::Method, ID>,
-        method: &M,
-    ) -> Result<core::Admit<'c, 'b, 'd, fifo::Index<'c>, ID>, Defer> {
-        let core = route.core();
-        let id = route.lease().id();
-        route.try_frame(
-            access,
-            |output, access| {
-                let mut encode = |queue: Option<short::Name<'_>>| {
-                    wire::Encoded::<<M as requests::Capture<'d, ID>>::Schema>::method_frame(
-                        output,
-                        id,
-                        <M as method::Spec>::ID.bytes(),
-                        |output| match queue {
-                            Some(queue) => {
-                                <M as requests::Capture<'d, ID>>::record(method, output, queue)
-                            }
-                            None => method::Record::record(method, output),
-                        },
-                    )
-                };
-                if !<M as requests::Capture<'d, ID>>::reference(method)
-                    .is_some_and(|name| name.is_empty())
-                {
-                    return encode(None);
-                }
-                core.shared().write(access, |state| {
-                    if state.connection.lifecycle.status().ready() != Some(route.epoch().raw()) {
-                        return encode(None);
-                    }
-                    state
-                        .routes
-                        .project(route.lease().raw(), |view| {
-                            let graph = view.topology.graph();
-                            let queue = match graph.current_state() {
-                                topology::records::queue::Current::Named { name, live: false } => {
-                                    Some(name.name())
-                                }
-                                _ => None,
-                            };
-                            encode(queue)
-                        })
-                        .unwrap_or_else(|| encode(None))
-                })
-            },
-            |route, frame, proof| {
-                commit::<M, ID>(core, ticket, route, |topo| {
-                    let view = proof.attach(frame).map_err(failure::Error::Protocol)?;
-                    <M as requests::Capture<'d, ID>>::capture(method, view, core.budget(), topo)
-                })
-            },
-        )
-    }
-}
+    type Proof = outputs::Detached<<M as requests::Capture<'d, ID>>::Schema>;
 
-fn commit<'o, 'r: 'o, 'c: 'r, 'b: 'c, 'd: 'b, M: method::Op<'d>, const ID: u8>(
-    core: core::Core<'o, 'r, 'c, 'b, 'd, ID, core::Methods>,
-    ticket: &cancel::Ticket<'o, 'd, lanes::Method, ID>,
-    route: route::View<'_, '_, '_, '_, 'r, 'c, 'b, 'd, ID>,
-    plan: impl FnOnce(
-        &mut topology::State<'_, 'c, 'b, 'd, ID>,
-    ) -> Result<work::Admit<'c, 'b, 'd, ID>, failure::Error>,
-) -> Result<fifo::Index<'c>, core::Reject<'b, 'd, Defer>> {
-    let permit = match route.channel.method_state().reserve(ticket.identity()) {
-        Ok(Some(permit)) => permit,
-        Ok(None) => return Err(core::Reject::Defer(Defer::Wait)),
-        Err(error) => return Err(core::Reject::Error(error)),
-    };
-    let admit = plan(route.topology)?;
-    permit.commit(route.topology, core.identities(), admit)?;
-    if matches!(<M::Response as method::Reply>::KIND, method::Kind::CloseOk) {
-        route.channel.close_sent(core.stores());
+    fn encode<'o, 'r: 'o, 'c: 'r, 'b: 'c>(
+        method: &M,
+        route: route::Route<'o, 'r, 'c, 'b, 'd, ID>,
+        access: &mut region::Token<region::Identity<'d>>,
+        output: &mut wire::Writer,
+    ) -> Self::Proof {
+        let current =
+            <M as requests::Capture<'d, ID>>::reference(method).is_some_and(|name| name.is_empty());
+        let frame = frame::Encoder::method(output, M::ID);
+        let fields = outputs::Fields::<<M as requests::Capture<'d, ID>>::Schema>::new(frame.out);
+        let fields = 'record: {
+            if !current {
+                break 'record method::Record::record(method, fields);
+            }
+            let state = access.borrow_mut(&route.core().session);
+            if state.connection.lifecycle.status().ready() != Some(route.epoch().raw()) {
+                break 'record method::Record::record(method, fields);
+            }
+            let Some(view) = state.routes.project(route.lease().raw()) else {
+                break 'record method::Record::record(method, fields);
+            };
+            let graph = view.topology.graph();
+            match graph.selection() {
+                queue::Current::Named { name, live: false } => {
+                    <M as requests::Capture<'d, ID>>::record(method, fields, name.name())
+                }
+                _ => method::Record::record(method, fields),
+            }
+        };
+        let proof = fields.finish();
+        frame.finish(frame::Type::METHOD, route.lease().id());
+        proof
     }
-    Ok(route.index.lane())
+
+    fn prepare<'c, 'b>(
+        method: &M,
+        proof: Self::Proof,
+        bytes: &[u8],
+        budget: &Budget<'d>,
+        topology: &mut topology::State<'_, 'c, 'b, 'd, ID>,
+    ) -> Result<work::Admit<'c, 'b, 'd, ID>, failure::Error> {
+        let view = proof.attach(bytes).map_err(failure::Error::Protocol)?;
+        <M as requests::Capture<'d, ID>>::capture(method, view, budget, topology)
+    }
 }
