@@ -1,94 +1,141 @@
-use dope_amqp091::failure;
-use dope_amqp091::message::field::{Table, Value};
-use o3::buffer::{self, storage};
+use amqp091::{channel, connection, wire};
+use dope_test::play;
+use std::{pin, task};
 
-pub mod check;
-pub mod ledger;
-pub mod rounds;
-pub mod settings;
-mod sink;
+pub mod rabbit;
 
-pub use sink::Sink;
-
-pub struct Fields {
-    pub bytes: storage::Shared,
-    pub valid: bool,
+pub struct Peer {
+    script: play::Script,
+    pub chunk: usize,
+    pub repeat: usize,
+    pub spent: usize,
 }
 
-impl Fields {
-    pub fn table(reverse: bool) -> Result<Value, failure::Error> {
-        let mut nested = Table::new();
-        let mut entries = [("a", Value::from(1i32)), ("z", Value::from(2i32))];
-        if reverse {
-            entries.reverse();
-        }
-        for (key, value) in entries {
-            nested.insert(key, value)?;
-        }
-
-        let mut table = Table::new();
-        let mut entries = [
-            ("a-nested", Value::table(nested)?),
-            ("m-replaced", Value::string(b"obsolete".to_vec())?),
-            ("z-id", Value::from(7i32)),
-        ];
-        if reverse {
-            entries.reverse();
-        }
-        for (key, value) in entries {
-            table.insert(key, value)?;
-        }
-        table.insert("m-replaced", Value::from(true))?;
-        Value::table(table)
-    }
-
-    pub fn tagged(tag: u8) -> Result<Self, storage::AllocError> {
-        let payload: Option<&[u8]> = match tag {
-            b't' => Some(&[2]),
-            b'b' => Some(&[0x80]),
-            b'B' => Some(&[0xff]),
-            b'U' | b's' | b'u' => Some(&[0xff, 0xfe]),
-            b'I' | b'i' => Some(&[0xff, 0xff, 0xff, 0xfe]),
-            b'L' | b'l' | b'T' => Some(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe]),
-            b'f' => Some(&[0x3f, 0xc0, 0, 0]),
-            b'd' => Some(&[0x3f, 0xf8, 0, 0, 0, 0, 0, 0]),
-            b'D' => Some(&[2, 0xff, 0xff, 0xff, 0xfe]),
-            b'S' | b'x' => Some(&[0, 0, 0, 2, 0xff, 0]),
-            b'A' => Some(&[0, 0, 0, 3, b't', 2, b'V']),
-            b'F' => Some(&[0, 0, 0, 4, 1, b'n', b't', 2]),
-            b'V' => Some(&[]),
-            _ => None,
-        };
-        let data = payload.unwrap_or_default();
-        let mut key = [0, 0, 0, 0, 1, b'k', tag];
-        key[..4].copy_from_slice(&(6 + data.len() as u32).to_be_bytes());
-        Ok(Self {
-            bytes: Self::content(0, 1 << 13, [&key, data, &[1, b'z', b'V']])?,
-            valid: payload.is_some(),
-        })
-    }
-
-    pub fn content(
-        size: u64,
-        flags: u16,
-        [head, body, tail]: [&[u8]; 3],
-    ) -> Result<storage::Shared, storage::AllocError> {
-        let size = size.to_be_bytes();
-        let flags = flags.to_be_bytes();
-        let parts = [&[0, 60, 0, 0][..], &size, &flags, head, body, tail];
-        let Some(bytes) =
-            buffer::raw::Slices::try_new(parts).map_err(storage::AllocError::Capacity)?
-        else {
-            unreachable!("header")
-        };
-        Ok(bytes.try_owned()?.into_shared())
-    }
-
-    pub fn header(flags: u16, bytes: &[u8]) -> Result<storage::Shared, storage::AllocError> {
-        Self::content(0, flags, [bytes, &[], &[]])
+impl Default for Peer {
+    fn default() -> Self {
+        Self::narrow(8)
     }
 }
 
-pub const NESTED_INVALID_TAG: &[u8] = &[
-    0, 0, 0, 15, 1, b'n', b'F', 0, 0, 0, 8, 1, b'a', b'A', 0, 0, 0, 1, b'?',
-];
+impl Peer {
+    pub fn run(
+        service: impl dope_fiber::Service<Input = amqp091::Broker, Output = Result<(), amqp091::Error>>,
+    ) {
+        use amqp091::Config;
+        use dope_test::play::Engine;
+        let config = Config::new("127.0.0.1", "token", "pw");
+        let result = config.serve::<Engine, _>(service);
+        assert!(matches!(result, Ok(Ok(()))), "{result:?}");
+    }
+
+    pub fn frame(at: u16, m: impl wire::Frame) -> Vec<u8> {
+        use amqp091::wire::Head;
+        use o3::data::bytes::write::Window;
+        let mut buf = [0; 4096];
+        let mut out = Window::new(&mut buf);
+        assert_eq!(Head::write(at, m, &mut out), Ok(()));
+        let count = out.count();
+        buf[..count].to_vec()
+    }
+
+    pub fn start(version: u8) -> Self {
+        use dope_test::play::Net;
+        let mut script = play::Script::new(&Net::new(), 1);
+        script.step(b"AMQP\0\0\x09\x01", b"");
+        let mut peer = Self {
+            script,
+            chunk: usize::MAX,
+            repeat: 1,
+            spent: 0,
+        };
+        peer.say(
+            0,
+            connection::Start {
+                version_minor: version,
+                mechanisms: b"EXTERNAL PLAIN",
+                locales: b"en_US",
+                ..Default::default()
+            },
+        );
+        if version == 9 {
+            peer.script.take();
+        }
+        peer
+    }
+
+    /// logged in, with channel 1 open, on a connection of so many channels
+    pub fn narrow(channels: u16) -> Self {
+        let mut p = Self::start(9);
+        p.tune(channels);
+        p.say(0, connection::OpenOk {});
+        p.open(1);
+        p
+    }
+
+    pub fn tune(&mut self, channels: u16) {
+        let tune = connection::Tune {
+            channel_max: channels,
+            frame_max: 0,
+            heartbeat: 2,
+        };
+        let ok = connection::TuneOk {
+            channel_max: tune.channel_max,
+            frame_max: 65536,
+            heartbeat: tune.heartbeat,
+        };
+        self.say(0, tune);
+        self.want(0, ok);
+        self.want(0, connection::Open { virtual_host: "/" });
+    }
+
+    pub fn open(&mut self, at: u16) {
+        self.want(at, channel::Open {});
+        self.say(at, channel::OpenOk {});
+    }
+
+    pub fn want(&mut self, at: u16, m: impl wire::Frame) {
+        self.sent(Self::frame(at, m));
+    }
+
+    pub fn sent(&mut self, bytes: Vec<u8>) {
+        self.script.step(bytes, b"");
+    }
+
+    pub fn rest(&mut self, ms: u32) {
+        self.script.pause(ms.into());
+    }
+
+    pub fn say(&mut self, at: u16, m: impl wire::Frame) {
+        self.bytes(Self::frame(at, m));
+    }
+
+    pub fn bytes(&mut self, bytes: Vec<u8>) {
+        self.script.step(b"", bytes);
+    }
+}
+
+impl dope_fiber::Op for Peer {
+    type Output = ();
+    fn poll(self: pin::Pin<&mut Self>, turn: &mut dope_fiber::Turn<'_>) -> task::Poll<()> {
+        use dope::timer::Due;
+        use std::ops::ControlFlow;
+        let p = self.get_mut();
+        match p.script.turn::<true>(turn.now(), p.chunk) {
+            ControlFlow::Break(()) if p.repeat > 1 => {
+                p.repeat -= 1;
+                p.script.again(2);
+            }
+            ControlFlow::Break(()) => return task::Poll::Ready(()),
+            ControlFlow::Continue(Some(data)) => {
+                assert_eq!(data[7..11], [0, 10, 0, 11]);
+                let start = connection::StartOk::read(&data[11..data.len() - 1]).expect("start ok");
+                assert_eq!(start.response, b"\0token\0pw");
+                assert_eq!(start.mechanism, "PLAIN");
+                assert!(start.client_properties.get("capabilities").is_some());
+            }
+            ControlFlow::Continue(None) => {}
+        }
+        turn.by(Due::PAST);
+        task::Poll::Pending
+    }
+}

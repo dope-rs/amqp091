@@ -1,36 +1,38 @@
 [package]
 name = "dope-amqp091"
-version.workspace = true
+version = "0.45.0"
 edition = "2024"
-rust-version.workspace = true
+rust-version = "1.100"
 authors = ["inq <gofiri@gmail.com>"]
-description = "Manifold-native AMQP 0-9-1 protocol core for dope"
+description = "Async RabbitMQ client"
 license = "MIT"
 repository = "https://github.com/dope-rs/amqp091"
 readme = "README.md"
+keywords = ["rabbitmq", "amqp", "client", "async", "messaging"]
+categories = ["network-programming", "asynchronous"]
+exclude = [".gitignore", "tests"]
 
-[workspace]
-members = ["fiber"]
-resolver = "2"
-
-[workspace.package]
-version = "0.43.0"
-rust-version = "1.100"
-
-[workspace.lints.clippy]
+[lints.clippy]
 err_expect = "allow"
 
-[lints]
-workspace = true
+[lib]
+name = "amqp091"
+test = false
 
 [dependencies]
-dope-fiber = "0.80.0"
-dope = "0.80.0"
-o3 = "0.65.0"
-pin-project = "1.2.0"
+dope-dns = { path = "../dope/layer2/dns", version = "0.82.0" }
+dope-manifold = { path = "../dope/layer1/manifold", version = "0.82.0" }
+dope-fiber = { path = "../dope/layer2/fiber", version = "0.82.0" }
+dope-tls = { path = "../dope/layer2/tls", version = "0.82.0" }
+dope = { path = "../dope/layer0/core", version = "0.82.0" }
+dope-sys = { path = "../dope/layer0/sys", version = "0.82.0" }
+o3 = { path = "../o3", version = "0.70.0" }
+zeroize = "1.9.2"
 
 [dev-dependencies]
-dope-test = "0.80.0"
+pin-project = "1.2.0"
+dope-test = { path = "../dope/layer2/test", version = "0.82.0" }
+clap = { version = "4.6.10", default-features = false, features = ["std", "derive"] }
 
 [profile.release]
 panic = "abort"
