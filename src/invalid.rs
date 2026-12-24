@@ -1,4 +1,5 @@
 use dope_dns::invalid;
+use dope_manifold::io::layer;
 use dope_sys::kernel;
 use std::{error, fmt, time};
 
@@ -9,6 +10,9 @@ pub enum Config {
     Native(kernel::Error),
     Login(crate::Error),
     Beat(time::Duration),
+    Tls(layer::Refused),
+    /// `secure` at a pool that names no TLS
+    Bare,
 }
 
 impl From<dope::Parse> for Config {
@@ -33,6 +37,10 @@ impl fmt::Display for Config {
             Self::Beat(d) => write!(
                 f,
                 "Use whole heartbeat seconds up to 65535 instead of {d:?}"
+            ),
+            Self::Tls(e) => e.fmt(f),
+            Self::Bare => f.write_str(
+                "secure needs a TLS at its pool, as in fiber::Over<amqp091::Broker, dope_tls::Rustls>",
             ),
         }
     }

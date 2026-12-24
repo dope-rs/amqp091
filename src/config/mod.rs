@@ -1,7 +1,7 @@
 use crate::invalid;
 use dope_fiber::resource;
 use dope_sys::ring;
-use std::{num, time};
+use std::{num, path, time};
 
 pub(crate) mod address;
 pub(crate) mod login;
@@ -32,7 +32,12 @@ pub(crate) mod login;
 #[derive(Clone)]
 pub struct Config {
     pub address: crate::Address,
-    pub tls: Option<dope_tls::Client>,
+    /// over a TLS that the pool names, as in `fiber::Over<amqp091::Broker, dope_tls::Rustls>`
+    pub secure: bool,
+    /// whom to trust beside those that browsers know
+    pub ca: Option<path::PathBuf>,
+    /// our own certificate and its key, for a peer that asks for one
+    pub identity: Option<(path::PathBuf, path::PathBuf)>,
     /// shown in the list of connections of the broker
     pub name: Option<String>,
     /// further client properties sent at login
@@ -62,7 +67,9 @@ impl Config {
                     password: Zeroizing::new(password.into()),
                 },
             },
-            tls: None,
+            secure: false,
+            ca: None,
+            identity: None,
             name: None,
             properties: Vec::new(),
             heartbeat: time::Duration::from_secs(60),
@@ -71,19 +78,20 @@ impl Config {
     }
 
     /// runs `service` until it returns
-    pub fn run<T: dope_fiber::Service<Input = crate::Broker>>(
-        &self,
-        service: T,
-    ) -> Result<T::Output, resource::Error<invalid::Config>> {
+    pub fn run<T>(&self, service: T) -> Result<T::Output, resource::Error<invalid::Config>>
+    where
+        T: dope_fiber::Service<Input: resource::Reach<Pool = crate::Broker>>,
+    {
         use dope::native::Engine;
         self.serve::<Engine, _>(service)
     }
 
     /// `run` on a chosen kernel interface
-    pub fn serve<K: ring::raw::Kernel, T: dope_fiber::Service<Input = crate::Broker>>(
-        &self,
-        service: T,
-    ) -> Result<T::Output, resource::Error<invalid::Config>> {
+    pub fn serve<K, T>(&self, service: T) -> Result<T::Output, resource::Error<invalid::Config>>
+    where
+        K: ring::raw::Kernel,
+        T: dope_fiber::Service<Input: resource::Reach<Pool = crate::Broker>>,
+    {
         use crate::lane::query::DEPTH;
         use dope_manifold::log::Stderr;
         service.run::<K, Stderr, DEPTH>(self)

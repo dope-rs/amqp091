@@ -1,4 +1,4 @@
-use dope_manifold::desk;
+use dope_manifold::{desk, io::layer};
 use std::fmt;
 
 /// why a connection or a channel ended
@@ -14,7 +14,7 @@ pub enum Fault {
     /// nothing came for two heartbeats
     Silent,
     Late,
-    Tls(dope_tls::Fault),
+    Tls(layer::Fault),
     Dns(dope_dns::Fault),
 }
 
@@ -30,8 +30,8 @@ impl From<desk::Miss> for Fault {
     }
 }
 
-impl From<dope_tls::Fault> for Fault {
-    fn from(value: dope_tls::Fault) -> Self {
+impl From<layer::Fault> for Fault {
+    fn from(value: layer::Fault) -> Self {
         Self::Tls(value)
     }
 }

@@ -1,7 +1,6 @@
 use crate::invalid;
 
 pub struct Own {
-    pub(super) tls: Option<dope_tls::Client>,
     pub(super) hello: zeroize::Zeroizing<Vec<u8>>,
     pub(super) vhost: String,
     pub(super) beat: u16,
@@ -17,7 +16,6 @@ impl Own {
             return Err(invalid::Config::Beat(c.heartbeat));
         }
         Ok(Self {
-            tls: c.tls.clone(),
             hello: hello(c).map_err(invalid::Config::Login)?,
             vhost: c.address.vhost.clone(),
             beat,

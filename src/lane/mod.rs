@@ -1,6 +1,9 @@
 use crate::wire;
 use dope::timer;
-use dope_manifold::{conn, desk, io};
+use dope_manifold::{
+    conn, desk,
+    io::{self, layer},
+};
 use std::{marker, ops};
 
 mod confirms;
@@ -15,8 +18,8 @@ mod slot;
 mod start;
 mod talk;
 
-pub struct Lane<'d, H, I> {
-    host: marker::PhantomData<fn(&mut H, I)>,
+pub struct Lane<'d, H, I, T> {
+    host: marker::PhantomData<fn(&mut H, I, T)>,
     start: start::Start,
     talk: talk::Talk<'d>,
     heard: Option<timer::Tick>,
@@ -24,29 +27,36 @@ pub struct Lane<'d, H, I> {
     said: Option<timer::Tick>,
 }
 
-impl<'d, H: desk::Lend<'d, query::Amqp, I>, I> conn::Kind<'d> for Lane<'d, H, I> {
-    type Protocol = dope_tls::Wire<'d, dope_tls::Client, Self>;
+impl<'d, H, I, T: layer::Client> conn::Kind<'d> for Lane<'d, H, I, T>
+where
+    H: layer::Lend<'d, query::Amqp, T, I>,
+{
+    type Protocol = T::Wire<'d, query::Amqp, Self>;
     type Intake = conn::Own<64>;
     type Door = desk::Dial<'d, query::Amqp, I>;
     type Pace = Self;
     const BESIDE: bool = true;
 }
 
-impl<H, I> io::Pace for Lane<'_, H, I> {
+impl<H, I, T> io::Pace for Lane<'_, H, I, T> {
     const WAIT: timer::Span = timer::Span::NEVER;
     const SHUT: Option<timer::Span> = None;
     const UNITS: u32 = 1;
 }
 
-impl<'d, H: desk::Lend<'d, query::Amqp, I>, I> dope_tls::Secure<'d, dope_tls::Client>
-    for Lane<'d, H, I>
+impl<'d, H, I, T: layer::Client> layer::Secure<'d, T::Side> for Lane<'d, H, I, T>
+where
+    H: layer::Lend<'d, query::Amqp, T, I>,
 {
-    fn tls(host: &mut H, _: &mut Self::Hold, _: u8) -> Option<dope_tls::Client> {
-        host.desk().own.tls.clone()
+    fn tls(host: &mut H, _: &mut Self::Hold, _: u8) -> Option<T::Side> {
+        host.side()
     }
 }
 
-impl<'d, H: desk::Lend<'d, query::Amqp, I>, I> desk::Carry<'d, query::Amqp> for Lane<'d, H, I> {
+impl<'d, H, I, T: layer::Client> desk::Carry<'d, query::Amqp> for Lane<'d, H, I, T>
+where
+    H: layer::Lend<'d, query::Amqp, T, I>,
+{
     fn blame(cause: io::Cause<&crate::Error>) -> crate::Fault {
         use dope_manifold::desk::Miss;
         match cause {
@@ -60,7 +70,10 @@ impl<'d, H: desk::Lend<'d, query::Amqp, I>, I> desk::Carry<'d, query::Amqp> for 
     }
 }
 
-impl<'d, H: desk::Lend<'d, query::Amqp, I>, I> io::Protocol<'d> for Lane<'d, H, I> {
+impl<'d, H, I, T: layer::Client> io::Protocol<'d> for Lane<'d, H, I, T>
+where
+    H: layer::Lend<'d, query::Amqp, T, I>,
+{
     type Host = H;
     type Hold = desk::Lane<'d, query::Amqp>;
     type Work = ();

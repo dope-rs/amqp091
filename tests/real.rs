@@ -2,6 +2,7 @@ pub mod common;
 
 use amqp091::{basic, confirm, exchange, queue};
 use common::rabbit;
+use dope_fiber::resource;
 use std::io;
 
 struct Feed;
@@ -489,7 +490,10 @@ impl Idle {
 
 #[dope_fiber::service]
 impl Login {
-    async fn serve(&mut self, broker: amqp091::Broker) -> Result<(), amqp091::Error> {
+    async fn serve(
+        &mut self,
+        broker: resource::Over<amqp091::Broker, dope_tls::Rustls>,
+    ) -> Result<(), amqp091::Error> {
         broker.connection().await?.close(200, "ok").await
     }
 }
@@ -531,7 +535,6 @@ impl Refused<'_> {
 
 #[test]
 fn real() -> io::Result<()> {
-    use dope_tls::{Client, Trust};
     use std::{env::current_exe, process::Command};
     let Some(node) = rabbit::Rabbit::start()? else {
         return Ok(());
@@ -564,14 +567,12 @@ fn real() -> io::Result<()> {
             && !log.contains(rabbit::USER),
         "{log}"
     );
-    let roots = Trust::roots(Some(&node.site.home.join("ca.pem"))).expect("roots");
-    let tls = Client::config(roots, &[], None).expect("client");
     let mut c = rabbit::Rabbit::config(node.tls);
-    let client = Client::new(tls, "localhost".try_into().expect("host"));
-    let other = client.to("elsewhere.test".try_into().expect("host"));
-    c.tls = Some(client);
+    c.secure = true;
+    c.ca = Some(node.site.home.join("ca.pem"));
+    c.address.host = "localhost".into();
     assert_eq!(c.run(Login).expect("tls"), Ok(()));
-    c.tls = Some(other);
+    c.address.host = "127.0.0.1".into();
     let bad = c.run(Login).expect("bad tls");
     assert!(
         matches!(&bad, Err(amqp091::Error::Fault(amqp091::Fault::Tls(e))) if e.to_string().contains("another name")),
