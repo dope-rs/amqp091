@@ -23,10 +23,8 @@ pub(crate) mod login;
 ///     }
 /// }
 ///
-/// let config = Config::new("localhost", "guest", "guest");
-/// match config.run(App) {
-///     Ok(result) => println!("{result:?}"),
-///     Err(error) => eprintln!("cannot start: {error}"),
+/// fn main() -> Result<(), dope_fiber::Exit> {
+///     Config::new("localhost", "guest", "guest").run(App)
 /// }
 /// ```
 #[derive(Clone)]
@@ -77,16 +75,18 @@ impl Config {
         }
     }
 
-    /// runs `service` until it returns
-    pub fn run<T>(&self, service: T) -> Result<T::Output, resource::Error<invalid::Config>>
+    /// runs it for a `main`: a start that failed and a program that failed are one `Exit`
+    pub fn run<S, T, E>(&self, service: S) -> Result<T, dope_fiber::Exit>
     where
-        T: dope_fiber::Service<Input: resource::Reach<Pool = crate::Broker>>,
+        S: dope_fiber::Service<Input: resource::Reach<Pool = crate::Broker>, Output = Result<T, E>>,
+        E: Into<dope_fiber::Exit>,
     {
         use dope::native::Engine;
-        self.serve::<Engine, _>(service)
+        let end = self.serve::<Engine, _>(service)?;
+        end.map_err(Into::into)
     }
 
-    /// `run` on a chosen kernel interface
+    /// on a chosen kernel interface, with each failure by its own type
     pub fn serve<K, T>(&self, service: T) -> Result<T::Output, resource::Error<invalid::Config>>
     where
         K: ring::raw::Kernel,

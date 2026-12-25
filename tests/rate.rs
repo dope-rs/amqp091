@@ -2,6 +2,7 @@ pub mod common;
 
 use amqp091::confirm;
 use common::rabbit;
+use dope::native;
 use std::io;
 
 const COUNT: u32 = 200_000;
@@ -85,9 +86,13 @@ fn drain() -> Result<(), amqp091::Error> {
     let port = var("RABBIT_PORT").expect("port").parse().expect("number");
     let config = rabbit::Rabbit::config(port);
     if var("RABBIT_BATCH").is_ok() {
-        config.run(Drain::<64>).expect("batch")
+        config
+            .serve::<native::Engine, _>(Drain::<64>)
+            .expect("batch")
     } else {
-        config.run(Drain::<1>).expect("consumer")
+        config
+            .serve::<native::Engine, _>(Drain::<1>)
+            .expect("consumer")
     }
 }
 
@@ -109,7 +114,9 @@ fn measure(node: &rabbit::Rabbit, batch: bool) -> io::Result<()> {
     for op in ["stat", "record"] {
         use std::{env::current_exe, process::Command};
         assert_eq!(
-            rabbit::Rabbit::config(node.port).run(Fill).expect("fill"),
+            rabbit::Rabbit::config(node.port)
+                .serve::<native::Engine, _>(Fill)
+                .expect("fill"),
             Ok(())
         );
         let mut cmd = Command::new("perf");

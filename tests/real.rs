@@ -2,6 +2,7 @@ pub mod common;
 
 use amqp091::{basic, confirm, exchange, queue};
 use common::rabbit;
+use dope::native;
 use dope_fiber::resource;
 use std::io;
 
@@ -540,21 +541,39 @@ fn real() -> io::Result<()> {
         return Ok(());
     };
     let mut c = rabbit::Rabbit::config(node.port);
-    assert_eq!(c.run(Feed).expect("feed"), Ok(()));
-    assert_eq!(c.run(Block(&node)).expect("alarm"), Ok(()));
-    assert_eq!(c.run(Large).expect("large"), Ok(()));
-    assert_eq!(c.run(Closes).expect("closes"), Ok(()));
-    assert_eq!(c.run(Back).expect("back"), Ok(()));
-    assert_eq!(c.run(Loss(&node)).expect("loss"), Ok(()));
+    assert_eq!(c.serve::<native::Engine, _>(Feed).expect("feed"), Ok(()));
+    assert_eq!(
+        c.serve::<native::Engine, _>(Block(&node)).expect("alarm"),
+        Ok(())
+    );
+    assert_eq!(c.serve::<native::Engine, _>(Large).expect("large"), Ok(()));
+    assert_eq!(
+        c.serve::<native::Engine, _>(Closes).expect("closes"),
+        Ok(())
+    );
+    assert_eq!(c.serve::<native::Engine, _>(Back).expect("back"), Ok(()));
+    assert_eq!(
+        c.serve::<native::Engine, _>(Loss(&node)).expect("loss"),
+        Ok(())
+    );
     for n in [1, 100] {
-        assert_eq!(c.run(Credit(n, &node)).expect("credit"), Ok(()));
+        assert_eq!(
+            c.serve::<native::Engine, _>(Credit(n, &node))
+                .expect("credit"),
+            Ok(())
+        );
     }
     c.heartbeat = std::time::Duration::from_secs(1);
-    assert_eq!(c.run(Idle).expect("idle"), Ok(()));
+    assert_eq!(c.serve::<native::Engine, _>(Idle).expect("idle"), Ok(()));
     let mut other = rabbit::Rabbit::config(node.port);
     other.address.login.password = "other".to_string().into();
     other.address.vhost = "missing".into();
-    assert_eq!(other.run(Refused(&node)).expect("refused"), Ok(()));
+    assert_eq!(
+        other
+            .serve::<native::Engine, _>(Refused(&node))
+            .expect("refused"),
+        Ok(())
+    );
     let out = Command::new(current_exe()?)
         .args(["--ignored", "--exact", "denied", "--nocapture"])
         .env("RABBIT_PORT", node.port.to_string())
@@ -571,9 +590,9 @@ fn real() -> io::Result<()> {
     c.secure = true;
     c.ca = Some(node.site.home.join("ca.pem"));
     c.address.host = "localhost".into();
-    assert_eq!(c.run(Login).expect("tls"), Ok(()));
+    assert_eq!(c.serve::<native::Engine, _>(Login).expect("tls"), Ok(()));
     c.address.host = "127.0.0.1".into();
-    let bad = c.run(Login).expect("bad tls");
+    let bad = c.serve::<native::Engine, _>(Login).expect("bad tls");
     assert!(
         matches!(&bad, Err(amqp091::Error::Fault(amqp091::Fault::Tls(e))) if e.to_string().contains("another name")),
         "{bad:?}"
@@ -588,7 +607,7 @@ fn denied() {
     let port = var("RABBIT_PORT").expect("port").parse().expect("number");
     let mut c = rabbit::Rabbit::config(port);
     c.address.login.password = "wrong".to_string().into();
-    let bad = c.run(Login).expect("password");
+    let bad = c.serve::<native::Engine, _>(Login).expect("password");
     assert!(
         matches!(&bad, Err(amqp091::Error::Fault(amqp091::Fault::Denied(amqp091::Error::Closed{code:403,text,..})))
         if text.contains("ACCESS_REFUSED") && !text.contains(rabbit::USER)),
@@ -596,7 +615,7 @@ fn denied() {
     );
     c = rabbit::Rabbit::config(port);
     c.address.vhost = format!("/missing/{}", rabbit::USER);
-    let bad = c.run(Login).expect("vhost");
+    let bad = c.serve::<native::Engine, _>(Login).expect("vhost");
     assert!(
         matches!(&bad, Err(amqp091::Error::Fault(amqp091::Fault::Denied(amqp091::Error::Closed{code:530,text,..})))
         if text.contains("/missing/********") && !text.contains(rabbit::USER)),

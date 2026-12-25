@@ -2,6 +2,7 @@ pub mod common;
 
 use amqp091::{basic, confirm, queue, tx};
 use common::rabbit;
+use dope::native;
 use std::{io, time};
 
 const GATE: &str = "gate";
@@ -200,8 +201,14 @@ impl Stage {
             return Ok(None);
         };
         let config = rabbit::Rabbit::config(node.port);
-        assert_eq!(config.run(Ready).expect("worker"), Ok(()));
-        assert_eq!(config.run(Judge).expect("worker"), Ok(Vec::new()));
+        assert_eq!(
+            config.serve::<native::Engine, _>(Ready).expect("worker"),
+            Ok(())
+        );
+        assert_eq!(
+            config.serve::<native::Engine, _>(Judge).expect("worker"),
+            Ok(Vec::new())
+        );
         let relay = dope_test::Relay::start(node.port)?;
         Ok(Some(Self { node, relay }))
     }
@@ -214,10 +221,10 @@ impl Stage {
             cut,
             body,
         };
-        let told = rabbit::Rabbit::config(self.relay.port).run(work);
+        let told = rabbit::Rabbit::config(self.relay.port).serve::<native::Engine, _>(work);
         let told = told.expect("worker").expect("stage");
         self.relay.open();
-        let found = rabbit::Rabbit::config(self.node.port).run(Judge);
+        let found = rabbit::Rabbit::config(self.node.port).serve::<native::Engine, _>(Judge);
         let found = found.expect("worker").expect("judge");
         assert!(
             what == What::Take || what == What::Purge || found.starts_with(b"a"),
@@ -414,7 +421,13 @@ fn refused() -> io::Result<()> {
         return Ok(());
     };
     let config = rabbit::Rabbit::config(stage.node.port);
-    assert_eq!(config.run(Refuse).expect("worker"), Ok(()));
-    assert_eq!(config.run(Judge).expect("worker"), Ok(b"ab".to_vec()));
+    assert_eq!(
+        config.serve::<native::Engine, _>(Refuse).expect("worker"),
+        Ok(())
+    );
+    assert_eq!(
+        config.serve::<native::Engine, _>(Judge).expect("worker"),
+        Ok(b"ab".to_vec())
+    );
     Ok(())
 }
