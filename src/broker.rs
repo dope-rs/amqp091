@@ -31,10 +31,10 @@ impl resource::Remote for Broker {
         let peer = Target::new(&c.address.host, port).map_err(invalid::Config::Host)?;
         let mut tls = None;
         if c.secure {
-            use dope_manifold::io::layer::peer::{Peer, Roots, Trust};
+            use dope_manifold::io::layer::peer::{Peer, Trust};
             let to = Peer {
                 name: &c.address.host,
-                trust: Trust::Full(Roots::Public(c.ca.as_deref())),
+                trust: Trust::Full(c.ca.as_deref()),
                 identity: c.identity.as_ref().map(|(cert, key)| (&**cert, &**key)),
                 alpn: &[],
                 ask: None,
